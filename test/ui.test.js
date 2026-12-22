@@ -153,3 +153,71 @@ test('chalkboard draws, pinches, guards artifacts, undoes, exports, and mirrors'
     child.kill('SIGTERM');
   }
 });
+
+test('bare root URL joins shared main room for editor and mirror', async () =>
+{
+  const port = 4121;
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  let browser;
+  try
+  {
+    await waitForHealth(port, 4000);
+    browser = await puppeteer.launch({
+      executablePath: '/usr/bin/google-chrome',
+      headless: 'new',
+      args: ['--no-sandbox', '--disable-gpu', '--window-size=1280,800']
+    });
+
+    const editor = await browser.newPage();
+    await editor.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await editor.goto('http://127.0.0.1:' + port + '/', { waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+
+    const editorMeta = await editor.evaluate(() =>
+    {
+      return {
+        room: window.MelBoard.getState().room,
+        href: location.href,
+        search: location.search
+      };
+    });
+    assert.equal(editorMeta.room, 'main');
+    assert.equal(editorMeta.search, '');
+
+    await editor.mouse.move(240, 220);
+    await editor.mouse.down();
+    await editor.mouse.move(420, 300, { steps: 12 });
+    await editor.mouse.up();
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    const mirror = await browser.newPage();
+    await mirror.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1 });
+    await mirror.goto('http://127.0.0.1:' + port + '/?view=1', { waitUntil: 'domcontentloaded' });
+    await mirror.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+    await mirror.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 5000 });
+
+    const mirrorMeta = await mirror.evaluate(() =>
+    {
+      return {
+        room: window.MelBoard.getState().room,
+        viewMode: window.MelBoard.getState().viewMode,
+        search: location.search
+      };
+    });
+    assert.equal(mirrorMeta.room, 'main');
+    assert.equal(mirrorMeta.viewMode, true);
+    assert.equal(mirrorMeta.search, '?view=1');
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});

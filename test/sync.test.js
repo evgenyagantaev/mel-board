@@ -111,3 +111,55 @@ test('editor stroke reaches the mirror and undo clears it', async () =>
     child.kill('SIGTERM');
   }
 });
+
+test('default main room syncs between two clients without custom room ids', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await waitFor(() => true, 10);
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'main';
+    const editor = await openClient(port, room, 'editor-main', false);
+    const mirror = await openClient(port, room, 'mirror-main', true);
+
+    const stroke = {
+      id: 'stroke-main-1',
+      color: '#f5f5f0',
+      width: 2.4,
+      type: 'chalk',
+      points: [{ x: 5, y: 5 }, { x: 25, y: 30 }]
+    };
+    editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+    await waitFor(() => mirror.messages.some((item) => item.type === 'stroke' && item.stroke.id === 'stroke-main-1'), 3000);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});

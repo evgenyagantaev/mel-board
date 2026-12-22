@@ -4,7 +4,7 @@
   const COLORS = ['#f5f5f0', '#ffe066', '#66d9ff', '#ff7aa2'];
   const WIDTHS = [2.4, 4.6, 8.2];
   const BOARD = '#161b18';
-  const ROOM_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+  const DEFAULT_ROOM = 'main';
 
   const canvas = document.getElementById('board');
   const ctx = canvas.getContext('2d', { alpha: false });
@@ -74,28 +74,6 @@
     return 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
   }
 
-  function makeRoomId()
-  {
-    let id = '';
-    const bytes = new Uint8Array(6);
-    if (window.crypto && crypto.getRandomValues)
-    {
-      crypto.getRandomValues(bytes);
-    }
-    else
-    {
-      for (let i = 0; i < bytes.length; i++)
-      {
-        bytes[i] = Math.floor(Math.random() * 256);
-      }
-    }
-    for (let i = 0; i < 6; i++)
-    {
-      id += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
-    }
-    return id;
-  }
-
   function ensureRoom()
   {
     const existing = (params.get('room') || '').toLowerCase();
@@ -103,11 +81,13 @@
     {
       return existing;
     }
-    const room = makeRoomId();
-    params.set('room', room);
-    const next = location.pathname + '?' + params.toString();
-    history.replaceState(null, '', next);
-    return room;
+    if (params.has('room'))
+    {
+      params.delete('room');
+      const query = params.toString();
+      history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+    }
+    return DEFAULT_ROOM;
   }
 
   function resize()
@@ -1085,7 +1065,13 @@
 
   async function copyMirror()
   {
-    const url = location.origin + location.pathname + '?room=' + encodeURIComponent(state.room) + '&view=1';
+    const query = new URLSearchParams();
+    if (state.room !== DEFAULT_ROOM)
+    {
+      query.set('room', state.room);
+    }
+    query.set('view', '1');
+    const url = location.origin + location.pathname + '?' + query.toString();
     try
     {
       await navigator.clipboard.writeText(url);
