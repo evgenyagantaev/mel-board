@@ -443,7 +443,14 @@
       {
         return;
       }
-      if (message.reason === 'invalid' || message.reason === 'limit' || pending.attempts >= ACK_MAX_ATTEMPTS)
+      if (message.reason === 'invalid')
+      {
+        clearAckTimer(pending);
+        pendingAcks.delete(message.id);
+        return;
+      }
+      // Keep retrying on transient limit/network pressure so ink is not lost on reload.
+      if (pending.attempts >= ACK_MAX_ATTEMPTS)
       {
         clearAckTimer(pending);
         pendingAcks.delete(message.id);

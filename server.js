@@ -88,6 +88,18 @@ function isPriorityMessage(message)
     || message.type === 'cancel-live';
 }
 
+function isDurableMessage(message)
+{
+  if (!message || typeof message.type !== 'string')
+  {
+    return false;
+  }
+  // Never silently drop commits or hello — lost strokes disappear after reload.
+  return message.type === 'hello'
+    || message.type === 'stroke'
+    || message.type === 'cancel-live';
+}
+
 app.get('/api/stream', (req, res) =>
 {
   const roomId = String(req.query.room || '');
@@ -181,6 +193,7 @@ wss.on('connection', (socket) =>
     }
 
     const priority = isPriorityMessage(message);
+    const durable = isDurableMessage(message);
     const now = Date.now();
     if (now - client.lastAt > 1000)
     {
@@ -191,8 +204,8 @@ wss.on('connection', (socket) =>
     if (priority)
     {
       client.priorityCount = (client.priorityCount || 0) + 1;
-      // Cap commits/undo/clear too — handwriting fits under this; floods do not.
-      if (client.priorityCount > 48)
+      // Rate-limit undo/erase/clear floods, but never drop stroke commits.
+      if (!durable && client.priorityCount > 48)
       {
         return;
       }

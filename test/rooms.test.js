@@ -99,7 +99,7 @@ test('undo history is capped by entry and point budget', () =>
   assert.ok(undoPoints <= 60000);
 });
 
-test('disconnect clears the sender live strokes for peers', () =>
+test('disconnect promotes sender live strokes into the room snapshot', () =>
 {
   const hub = createRoomHub();
   const editor = { id: 'editor', role: 'editor', kind: 'ws' };
@@ -113,7 +113,10 @@ test('disconnect clears the sender live strokes for peers', () =>
   assert.equal(room.live.has('live-temp'), true);
   const ended = hub.leave(room, editor);
   assert.equal(room.live.has('live-temp'), false);
-  assert.ok(ended.some((event) => event.type === 'live-end' && event.id === 'live-temp'));
+  assert.equal(room.strokes.some((stroke) => stroke.id === 'live-temp'), true);
+  assert.ok(ended.some((event) => event.type === 'stroke' && event.stroke.id === 'live-temp'));
+  const snap = hub.snapshot(room);
+  assert.equal(snap.strokes.some((stroke) => stroke.id === 'live-temp'), true);
 });
 
 test('room enforces total point budget across strokes', () =>

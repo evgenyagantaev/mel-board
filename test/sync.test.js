@@ -112,6 +112,131 @@ test('editor stroke reaches the mirror and undo clears it', async () =>
   }
 });
 
+test('reconnect snapshot keeps every stroke from three multi-stroke formulas', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await waitFor(() => true, 10);
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'reload1';
+    const editor = await openClient(port, room, 'editor-reload', false);
+    const expectedIds = [];
+
+    function curvedStroke(id, pointCount, ox, oy)
+    {
+      const points = [];
+      for (let i = 0; i < pointCount; i++)
+      {
+        const t = i / Math.max(1, pointCount - 1);
+        points.push({
+          x: ox + i * 0.4 + Math.sin(i / 5) * 9,
+          y: oy + Math.cos(i / 4) * 12 + t * 6
+        });
+      }
+      return {
+        id,
+        color: '#f5f5f0',
+        width: 4.6,
+        type: 'chalk',
+        points
+      };
+    }
+
+    // Three formula-like lines with mixed long letters and tiny marks.
+    const lines = [
+      ['e', 'eq', 'm', 'c', '2'],
+      ['S', 'lp', 'q', 'rp', 'eq2', 'int', 'L', 'lp2', 'qd', 'cm1', 'q2', 'cm2', 't', 'rp2', 'd', 't2'],
+      ['q3', 'lp3', 't1', 'rp3', 'eq3', 'q4', 'lp4', 't2b', 'rp4', 'eq4', 'zero']
+    ];
+    let lineIndex = 0;
+    for (const line of lines)
+    {
+      let glyph = 0;
+      for (const name of line)
+      {
+        const long = name.length > 2 || 'eSmLcLqdqS'.includes(name[0]);
+        const count = long ? 160 + (glyph % 5) * 20 : 2 + (glyph % 2);
+        const stroke = curvedStroke(
+          'f' + lineIndex + '-' + name,
+          count,
+          glyph * 28,
+          lineIndex * 70
+        );
+        expectedIds.push(stroke.id);
+        if (count > 8)
+        {
+          // Simulate a dropped final commit: only live reaches the server for some glyphs.
+          const dropCommit = glyph % 4 === 1;
+          for (let step = 1; step <= 5; step++)
+          {
+            editor.ws.send(JSON.stringify({
+              type: 'live',
+              stroke: {
+                ...stroke,
+                points: stroke.points.slice(0, Math.max(2, Math.floor((stroke.points.length * step) / 5)))
+              }
+            }));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          if (!dropCommit)
+          {
+            editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+          }
+          // else: leave only in room.live — reboot/leave must still persist it
+        }
+        else
+        {
+          editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        glyph += 1;
+      }
+      lineIndex += 1;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    editor.ws.close();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const reloaded = await openClient(port, room, 'editor-reloaded', false);
+    const snapshot = reloaded.messages.find((msg) => msg.type === 'snapshot');
+    assert.ok(snapshot);
+    const gotIds = new Set(snapshot.strokes.map((stroke) => stroke.id));
+    const missing = expectedIds.filter((id) => !gotIds.has(id));
+    assert.deepEqual(missing, [], 'missing strokes after reconnect: ' + missing.join(','));
+    assert.equal(snapshot.strokes.length >= expectedIds.length, true);
+
+    reloaded.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
 test('handwriting-like strokes keep full point paths on the mirror over WS', async () =>
 {
   const port = 3900 + Math.floor(Math.random() * 200);
