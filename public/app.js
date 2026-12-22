@@ -1,0 +1,1279 @@
+(function ()
+{
+  const Geo = window.MelGeometry;
+  const COLORS = ['#f5f5f0', '#ffe066', '#66d9ff', '#ff7aa2'];
+  const WIDTHS = [2.4, 4.6, 8.2];
+  const BOARD = '#161b18';
+  const ROOM_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const params = new URLSearchParams(location.search);
+  const viewMode = params.get('view') === '1';
+
+  const state = {
+    room: ensureRoom(),
+    clientId: makeId(),
+    strokes: [],
+    liveRemote: new Map(),
+    current: null,
+    tool: 'draw',
+    color: COLORS[0],
+    width: WIDTHS[1],
+    grid: false,
+    scale: 1,
+    panX: 0,
+    panY: 0,
+    follow: true,
+    presenterView: null,
+    canUndo: false,
+    canRedo: false,
+    connected: false
+  };
+
+  const pointers = new Map();
+  let gesture = null;
+  let spaceDown = false;
+  let drawSession = null;
+  let eraseSession = null;
+  let panSession = null;
+  let pinchSession = null;
+  let ignoreDrawUntilUp = false;
+  let renderQueued = false;
+  let socket = null;
+  let eventSource = null;
+  let reconnectTimer = 0;
+  let liveTimer = 0;
+  let viewTimer = 0;
+  let toastTimer = 0;
+  let dpr = 1;
+
+  const ui = {
+    toolbar: document.getElementById('toolbar'),
+    showToolbarBtn: document.getElementById('showToolbarBtn'),
+    hideToolbarBtn: document.getElementById('hideToolbarBtn'),
+    zoomLabel: document.getElementById('zoomLabel'),
+    statusChip: document.getElementById('statusChip'),
+    viewerBar: document.getElementById('viewerBar'),
+    followToggle: document.getElementById('followToggle'),
+    toast: document.getElementById('toast'),
+    confirmClear: document.getElementById('confirmClear'),
+    eraseBtn: document.getElementById('eraseBtn'),
+    handBtn: document.getElementById('handBtn'),
+    gridBtn: document.getElementById('gridBtn'),
+    undoBtn: document.getElementById('undoBtn'),
+    redoBtn: document.getElementById('redoBtn')
+  };
+
+  function makeId()
+  {
+    if (window.crypto && crypto.randomUUID)
+    {
+      return crypto.randomUUID();
+    }
+    return 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  function makeRoomId()
+  {
+    let id = '';
+    const bytes = new Uint8Array(6);
+    if (window.crypto && crypto.getRandomValues)
+    {
+      crypto.getRandomValues(bytes);
+    }
+    else
+    {
+      for (let i = 0; i < bytes.length; i++)
+      {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    for (let i = 0; i < 6; i++)
+    {
+      id += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
+    }
+    return id;
+  }
+
+  function ensureRoom()
+  {
+    const existing = (params.get('room') || '').toLowerCase();
+    if (/^[a-z0-9]{4,12}$/.test(existing))
+    {
+      return existing;
+    }
+    const room = makeRoomId();
+    params.set('room', room);
+    const next = location.pathname + '?' + params.toString();
+    history.replaceState(null, '', next);
+    return room;
+  }
+
+  function resize()
+  {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    if (state.panX === 0 && state.panY === 0 && state.scale === 1 && state.strokes.length === 0)
+    {
+      state.panX = w / 2;
+      state.panY = h / 2;
+    }
+    requestRender();
+  }
+
+  function requestRender()
+  {
+    if (renderQueued)
+    {
+      return;
+    }
+    renderQueued = true;
+    requestAnimationFrame(render);
+  }
+
+  function drawStroke(target, stroke)
+  {
+    const points = stroke.points;
+    if (!points || points.length === 0)
+    {
+      return;
+    }
+    target.strokeStyle = stroke.color;
+    target.fillStyle = stroke.color;
+    target.lineWidth = stroke.width;
+    target.lineCap = 'round';
+    target.lineJoin = 'round';
+    target.globalAlpha = 0.94;
+
+    if (points.length === 1)
+    {
+      target.beginPath();
+      target.arc(points[0].x, points[0].y, stroke.width / 2, 0, Math.PI * 2);
+      target.fill();
+      target.globalAlpha = 1;
+      return;
+    }
+
+    target.beginPath();
+    target.moveTo(points[0].x, points[0].y);
+    if (points.length === 2)
+    {
+      target.lineTo(points[1].x, points[1].y);
+    }
+    else
+    {
+      for (let i = 1; i < points.length - 1; i++)
+      {
+        const midX = (points[i].x + points[i + 1].x) / 2;
+        const midY = (points[i].y + points[i + 1].y) / 2;
+        target.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
+      }
+      const last = points[points.length - 1];
+      target.lineTo(last.x, last.y);
+    }
+    target.stroke();
+    target.globalAlpha = 1;
+  }
+
+  function drawGrid(target, viewW, viewH)
+  {
+    const spacing = 32;
+    const topLeft = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+    const bottomRight = Geo.screenToWorld(viewW, viewH, state.panX, state.panY, state.scale);
+    const startX = Math.floor(topLeft.x / spacing) * spacing;
+    const startY = Math.floor(topLeft.y / spacing) * spacing;
+    const radius = Math.max(0.7, 1.15 / state.scale);
+    target.fillStyle = 'rgba(245, 245, 240, 0.16)';
+    for (let x = startX; x <= bottomRight.x; x += spacing)
+    {
+      for (let y = startY; y <= bottomRight.y; y += spacing)
+      {
+        target.beginPath();
+        target.arc(x, y, radius, 0, Math.PI * 2);
+        target.fill();
+      }
+    }
+  }
+
+  function render()
+  {
+    renderQueued = false;
+    const viewW = window.innerWidth;
+    const viewH = window.innerHeight;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = BOARD;
+    ctx.fillRect(0, 0, viewW, viewH);
+    ctx.save();
+    ctx.translate(state.panX, state.panY);
+    ctx.scale(state.scale, state.scale);
+    if (state.grid)
+    {
+      drawGrid(ctx, viewW, viewH);
+    }
+    for (const stroke of state.strokes)
+    {
+      drawStroke(ctx, stroke);
+    }
+    for (const stroke of state.liveRemote.values())
+    {
+      drawStroke(ctx, stroke);
+    }
+    if (state.current)
+    {
+      drawStroke(ctx, state.current);
+    }
+    ctx.restore();
+    ui.zoomLabel.textContent = Math.round(state.scale * 100) + '%';
+  }
+
+  function worldFromEvent(event)
+  {
+    return Geo.screenToWorld(event.clientX, event.clientY, state.panX, state.panY, state.scale);
+  }
+
+  function setStatus(text, ok)
+  {
+    ui.statusChip.textContent = text;
+    ui.statusChip.style.color = ok ? '#b7e0b0' : '#c9cfc8';
+  }
+
+  function showToast(text)
+  {
+    ui.toast.textContent = text;
+    ui.toast.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => ui.toast.classList.add('hidden'), 2200);
+  }
+
+  function send(message)
+  {
+    if (socket && socket.readyState === 1)
+    {
+      socket.send(JSON.stringify(message));
+      return;
+    }
+    if (eventSource)
+    {
+      fetch('/api/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room: state.room,
+          client: state.clientId,
+          message
+        })
+      }).catch(() => {});
+    }
+  }
+
+  function applySnapshot(message)
+  {
+    state.strokes = Array.isArray(message.strokes) ? message.strokes : [];
+    state.liveRemote = new Map();
+    for (const stroke of message.live || [])
+    {
+      state.liveRemote.set(stroke.id, stroke);
+    }
+    state.canUndo = !!message.canUndo;
+    state.canRedo = !!message.canRedo;
+    if (message.viewport)
+    {
+      state.presenterView = message.viewport;
+      if (viewMode && state.follow)
+      {
+        applyPresenterView();
+      }
+    }
+    syncHistoryButtons();
+    requestRender();
+  }
+
+  function applyRemote(message)
+  {
+    if (!message || !message.type)
+    {
+      return;
+    }
+    if (message.type === 'snapshot')
+    {
+      applySnapshot(message);
+      return;
+    }
+    if (message.type === 'stroke')
+    {
+      state.liveRemote.delete(message.stroke.id);
+      if (!state.strokes.some((stroke) => stroke.id === message.stroke.id))
+      {
+        state.strokes.push(message.stroke);
+      }
+      state.canUndo = message.canUndo !== false;
+      state.canRedo = false;
+      syncHistoryButtons();
+      requestRender();
+      return;
+    }
+    if (message.type === 'live')
+    {
+      if (state.current && message.stroke.id === state.current.id)
+      {
+        return;
+      }
+      state.liveRemote.set(message.stroke.id, message.stroke);
+      requestRender();
+      return;
+    }
+    if (message.type === 'live-end')
+    {
+      state.liveRemote.delete(message.id);
+      requestRender();
+      return;
+    }
+    if (message.type === 'erase')
+    {
+      const ids = new Set(message.ids || []);
+      state.strokes = state.strokes.filter((stroke) => !ids.has(stroke.id));
+      state.canUndo = true;
+      state.canRedo = false;
+      syncHistoryButtons();
+      requestRender();
+      return;
+    }
+    if (message.type === 'history')
+    {
+      state.strokes = message.strokes || [];
+      state.liveRemote.clear();
+      state.canUndo = !!message.canUndo;
+      state.canRedo = !!message.canRedo;
+      syncHistoryButtons();
+      requestRender();
+      return;
+    }
+    if (message.type === 'viewport' && message.viewport)
+    {
+      state.presenterView = message.viewport;
+      if (viewMode && state.follow)
+      {
+        applyPresenterView();
+      }
+    }
+  }
+
+  function applyPresenterView()
+  {
+    const view = state.presenterView;
+    if (!view)
+    {
+      return;
+    }
+    state.scale = Geo.clampScale(view.scale);
+    state.panX = window.innerWidth / 2 - view.cx * state.scale;
+    state.panY = window.innerHeight / 2 - view.cy * state.scale;
+    requestRender();
+  }
+
+  function currentViewport()
+  {
+    return {
+      cx: (window.innerWidth / 2 - state.panX) / state.scale,
+      cy: (window.innerHeight / 2 - state.panY) / state.scale,
+      scale: state.scale
+    };
+  }
+
+  function scheduleViewportSend()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    clearTimeout(viewTimer);
+    viewTimer = setTimeout(() =>
+    {
+      send({ type: 'viewport', viewport: currentViewport() });
+    }, 40);
+  }
+
+  function connectWs()
+  {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(proto + '//' + location.host + '/ws');
+    socket = ws;
+    ws.addEventListener('open', () =>
+    {
+      state.connected = true;
+      setStatus('на связи', true);
+      ws.send(JSON.stringify({
+        type: 'hello',
+        room: state.room,
+        client: state.clientId,
+        view: viewMode
+      }));
+      scheduleViewportSend();
+    });
+    ws.addEventListener('message', (event) =>
+    {
+      try
+      {
+        applyRemote(JSON.parse(event.data));
+      }
+      catch (_err)
+      {
+      }
+    });
+    ws.addEventListener('close', () =>
+    {
+      if (socket === ws)
+      {
+        socket = null;
+        state.connected = false;
+        setStatus('нет связи', false);
+        scheduleReconnect();
+      }
+    });
+    ws.addEventListener('error', () =>
+    {
+      ws.close();
+    });
+  }
+
+  function connectSse()
+  {
+    const url = '/api/stream?room=' + encodeURIComponent(state.room)
+      + '&client=' + encodeURIComponent(state.clientId)
+      + (viewMode ? '&view=1' : '');
+    const source = new EventSource(url);
+    eventSource = source;
+    source.onmessage = (event) =>
+    {
+      try
+      {
+        applyRemote(JSON.parse(event.data));
+        state.connected = true;
+        setStatus('на связи', true);
+      }
+      catch (_err)
+      {
+      }
+    };
+    source.onerror = () =>
+    {
+      source.close();
+      if (eventSource === source)
+      {
+        eventSource = null;
+        state.connected = false;
+        setStatus('нет связи', false);
+        scheduleReconnect();
+      }
+    };
+  }
+
+  function scheduleReconnect()
+  {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, 900);
+  }
+
+  function connect()
+  {
+    if (socket || eventSource)
+    {
+      return;
+    }
+    if (window.WebSocket)
+    {
+      connectWs();
+      setTimeout(() =>
+      {
+        if (!state.connected && !eventSource)
+        {
+          if (socket)
+          {
+            socket.close();
+            socket = null;
+          }
+          connectSse();
+        }
+      }, 1200);
+    }
+    else
+    {
+      connectSse();
+    }
+  }
+
+  function syncHistoryButtons()
+  {
+    ui.undoBtn.disabled = !state.canUndo;
+    ui.redoBtn.disabled = !state.canRedo;
+  }
+
+  function setTool(tool)
+  {
+    state.tool = tool;
+    ui.eraseBtn.classList.toggle('active', tool === 'erase');
+    ui.handBtn.classList.toggle('active', tool === 'hand');
+    document.body.classList.toggle('hand-mode', tool === 'hand');
+    if (tool === 'draw')
+    {
+      ui.eraseBtn.classList.remove('active');
+      ui.handBtn.classList.remove('active');
+    }
+  }
+
+  function beginDraw(event)
+  {
+    const point = worldFromEvent(event);
+    state.current = {
+      id: makeId(),
+      color: state.color,
+      width: state.width,
+      type: 'chalk',
+      points: [point]
+    };
+    drawSession = {
+      pointerId: event.pointerId,
+      startedAt: performance.now(),
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: 0
+    };
+    requestRender();
+  }
+
+  function addDrawPoint(event)
+  {
+    if (!state.current || !drawSession)
+    {
+      return;
+    }
+    const point = worldFromEvent(event);
+    const last = state.current.points[state.current.points.length - 1];
+    const minDist = 1.1 / state.scale;
+    if (Math.hypot(point.x - last.x, point.y - last.y) < minDist)
+    {
+      return;
+    }
+    if (state.current.points.length >= 2500)
+    {
+      return;
+    }
+    state.current.points.push(point);
+    drawSession.moved = Math.max(
+      drawSession.moved,
+      Math.hypot(event.clientX - drawSession.startX, event.clientY - drawSession.startY)
+    );
+    scheduleLive();
+    requestRender();
+  }
+
+  function scheduleLive()
+  {
+    if (!state.current)
+    {
+      return;
+    }
+    if (liveTimer)
+    {
+      return;
+    }
+    liveTimer = setTimeout(() =>
+    {
+      liveTimer = 0;
+      if (state.current)
+      {
+        send({ type: 'live', stroke: state.current });
+      }
+    }, 40);
+  }
+
+  function finishDraw()
+  {
+    clearTimeout(liveTimer);
+    liveTimer = 0;
+    if (!state.current)
+    {
+      drawSession = null;
+      return;
+    }
+    const stroke = state.current;
+    state.current = null;
+    drawSession = null;
+    state.strokes.push(stroke);
+    state.canUndo = true;
+    state.canRedo = false;
+    syncHistoryButtons();
+    send({ type: 'stroke', stroke });
+    requestRender();
+  }
+
+  function cancelDraw()
+  {
+    clearTimeout(liveTimer);
+    liveTimer = 0;
+    if (state.current)
+    {
+      send({ type: 'cancel-live', id: state.current.id });
+    }
+    state.current = null;
+    drawSession = null;
+    requestRender();
+  }
+
+  function eraseAt(event)
+  {
+    const point = worldFromEvent(event);
+    const radius = 18 / state.scale;
+    const hit = [];
+    for (const stroke of state.strokes)
+    {
+      if (Geo.strokeHits(stroke, point.x, point.y, radius))
+      {
+        hit.push(stroke.id);
+      }
+    }
+    if (hit.length === 0)
+    {
+      return;
+    }
+    const ids = new Set(hit);
+    const removed = state.strokes.filter((stroke) => ids.has(stroke.id));
+    state.strokes = state.strokes.filter((stroke) => !ids.has(stroke.id));
+    for (const stroke of removed)
+    {
+      eraseSession.removed.push(stroke);
+    }
+    requestRender();
+  }
+
+  function finishErase()
+  {
+    if (!eraseSession)
+    {
+      return;
+    }
+    const ids = eraseSession.removed.map((stroke) => stroke.id);
+    eraseSession = null;
+    if (ids.length === 0)
+    {
+      return;
+    }
+    state.canUndo = true;
+    state.canRedo = false;
+    syncHistoryButtons();
+    send({ type: 'erase', ids });
+  }
+
+  function startPan(event)
+  {
+    panSession = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      panX: state.panX,
+      panY: state.panY
+    };
+    document.body.classList.add('panning');
+  }
+
+  function movePan(event)
+  {
+    if (!panSession)
+    {
+      return;
+    }
+    state.panX = panSession.panX + (event.clientX - panSession.x);
+    state.panY = panSession.panY + (event.clientY - panSession.y);
+    if (viewMode)
+    {
+      state.follow = false;
+      ui.followToggle.checked = false;
+    }
+    scheduleViewportSend();
+    requestRender();
+  }
+
+  function endPan()
+  {
+    panSession = null;
+    document.body.classList.remove('panning');
+  }
+
+  function activePoints()
+  {
+    return Array.from(pointers.values());
+  }
+
+  function startPinch()
+  {
+    const pts = activePoints();
+    if (pts.length < 2)
+    {
+      return;
+    }
+    const a = pts[0];
+    const b = pts[1];
+    pinchSession = {
+      mid: Geo.midpoint(a, b),
+      dist: Geo.distance(a, b)
+    };
+    gesture = 'pinch';
+  }
+
+  function movePinch()
+  {
+    const pts = activePoints();
+    if (pts.length < 2 || !pinchSession)
+    {
+      return;
+    }
+    const a = pts[0];
+    const b = pts[1];
+    const nextMid = Geo.midpoint(a, b);
+    const nextDist = Geo.distance(a, b);
+    const next = Geo.applyPinch(
+      state.panX,
+      state.panY,
+      state.scale,
+      pinchSession.mid,
+      nextMid,
+      pinchSession.dist,
+      nextDist
+    );
+    state.scale = next.scale;
+    state.panX = next.panX;
+    state.panY = next.panY;
+    pinchSession = { mid: nextMid, dist: nextDist };
+    if (viewMode)
+    {
+      state.follow = false;
+      ui.followToggle.checked = false;
+    }
+    scheduleViewportSend();
+    requestRender();
+  }
+
+  function wantsPan(event)
+  {
+    return viewMode
+      || state.tool === 'hand'
+      || spaceDown
+      || event.button === 1
+      || event.buttons === 4;
+  }
+
+  function onPointerDown(event)
+  {
+    if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 1)
+    {
+      return;
+    }
+    try
+    {
+      canvas.setPointerCapture(event.pointerId);
+    }
+    catch (_err)
+    {
+    }
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
+
+    if (pointers.size >= 2)
+    {
+      if (drawSession)
+      {
+        const cancel = Geo.shouldCancelNascentStroke(
+          drawSession.startedAt,
+          performance.now(),
+          drawSession.moved,
+          state.current ? state.current.points.length : 0
+        );
+        if (cancel)
+        {
+          cancelDraw();
+        }
+        else
+        {
+          finishDraw();
+        }
+      }
+      if (eraseSession)
+      {
+        finishErase();
+      }
+      endPan();
+      ignoreDrawUntilUp = true;
+      startPinch();
+      event.preventDefault();
+      return;
+    }
+
+    if (ignoreDrawUntilUp)
+    {
+      return;
+    }
+
+    if (wantsPan(event))
+    {
+      startPan(event);
+      gesture = 'pan';
+      event.preventDefault();
+      return;
+    }
+
+    if (viewMode)
+    {
+      startPan(event);
+      gesture = 'pan';
+      return;
+    }
+
+    if (state.tool === 'erase')
+    {
+      eraseSession = { removed: [] };
+      eraseAt(event);
+      gesture = 'erase';
+      event.preventDefault();
+      return;
+    }
+
+    beginDraw(event);
+    gesture = 'draw';
+    event.preventDefault();
+  }
+
+  function onPointerMove(event)
+  {
+    if (!pointers.has(event.pointerId))
+    {
+      return;
+    }
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
+
+    if (pointers.size >= 2 || gesture === 'pinch')
+    {
+      movePinch();
+      event.preventDefault();
+      return;
+    }
+
+    if (gesture === 'pan')
+    {
+      movePan(event);
+      event.preventDefault();
+      return;
+    }
+    if (gesture === 'erase')
+    {
+      eraseAt(event);
+      event.preventDefault();
+      return;
+    }
+    if (gesture === 'draw')
+    {
+      addDrawPoint(event);
+      event.preventDefault();
+    }
+  }
+
+  function onPointerUp(event)
+  {
+    if (!pointers.has(event.pointerId))
+    {
+      return;
+    }
+    pointers.delete(event.pointerId);
+
+    if (gesture === 'pinch')
+    {
+      if (pointers.size >= 2)
+      {
+        startPinch();
+      }
+      else
+      {
+        pinchSession = null;
+        gesture = null;
+        if (pointers.size === 0)
+        {
+          ignoreDrawUntilUp = false;
+        }
+      }
+      return;
+    }
+
+    if (gesture === 'draw')
+    {
+      finishDraw();
+    }
+    else if (gesture === 'erase')
+    {
+      finishErase();
+    }
+    else if (gesture === 'pan')
+    {
+      endPan();
+    }
+    gesture = null;
+    if (pointers.size === 0)
+    {
+      ignoreDrawUntilUp = false;
+    }
+  }
+
+  function resetView()
+  {
+    state.scale = 1;
+    state.panX = window.innerWidth / 2;
+    state.panY = window.innerHeight / 2;
+    if (viewMode)
+    {
+      state.follow = false;
+      ui.followToggle.checked = false;
+    }
+    scheduleViewportSend();
+    requestRender();
+  }
+
+  function fitAll()
+  {
+    const bounds = Geo.strokeBounds(state.strokes);
+    if (!bounds)
+    {
+      resetView();
+      return;
+    }
+    const fitted = Geo.fitBounds(bounds, window.innerWidth, window.innerHeight, 56);
+    state.scale = fitted.scale;
+    state.panX = fitted.panX;
+    state.panY = fitted.panY;
+    if (viewMode)
+    {
+      state.follow = false;
+      ui.followToggle.checked = false;
+    }
+    scheduleViewportSend();
+    requestRender();
+  }
+
+  function exportCanvas()
+  {
+    const bounds = Geo.strokeBounds(state.strokes);
+    const pad = 48;
+    let minX;
+    let minY;
+    let maxX;
+    let maxY;
+    if (bounds)
+    {
+      minX = bounds.minX - pad;
+      minY = bounds.minY - pad;
+      maxX = bounds.maxX + pad;
+      maxY = bounds.maxY + pad;
+    }
+    else
+    {
+      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
+      minX = tl.x;
+      minY = tl.y;
+      maxX = br.x;
+      maxY = br.y;
+    }
+
+    let worldW = Math.max(1, maxX - minX);
+    let worldH = Math.max(1, maxY - minY);
+    let scale = 2;
+    const maxSide = 4096;
+    if (worldW * scale > maxSide || worldH * scale > maxSide)
+    {
+      scale = Math.min(maxSide / worldW, maxSide / worldH);
+    }
+
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(worldW * scale));
+    out.height = Math.max(1, Math.round(worldH * scale));
+    const outCtx = out.getContext('2d');
+    outCtx.fillStyle = BOARD;
+    outCtx.fillRect(0, 0, out.width, out.height);
+    outCtx.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
+    if (state.grid)
+    {
+      const spacing = 32;
+      const startX = Math.floor(minX / spacing) * spacing;
+      const startY = Math.floor(minY / spacing) * spacing;
+      outCtx.fillStyle = 'rgba(245, 245, 240, 0.16)';
+      for (let x = startX; x <= maxX; x += spacing)
+      {
+        for (let y = startY; y <= maxY; y += spacing)
+        {
+          outCtx.beginPath();
+          outCtx.arc(x, y, 1.1, 0, Math.PI * 2);
+          outCtx.fill();
+        }
+      }
+    }
+    for (const stroke of state.strokes)
+    {
+      drawStroke(outCtx, stroke);
+    }
+    return out;
+  }
+
+  function canvasBlob(source)
+  {
+    return new Promise((resolve, reject) =>
+    {
+      source.toBlob((blob) =>
+      {
+        if (blob)
+        {
+          resolve(blob);
+        }
+        else
+        {
+          reject(new Error('png_failed'));
+        }
+      }, 'image/png');
+    });
+  }
+
+  function downloadBlob(blob, name)
+  {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  async function copyPng()
+  {
+    const blob = await canvasBlob(exportCanvas());
+    try
+    {
+      if (!navigator.clipboard || !window.ClipboardItem)
+      {
+        throw new Error('clipboard_unavailable');
+      }
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': blob })
+      ]);
+      showToast('Скопировано в буфер');
+    }
+    catch (_err)
+    {
+      downloadBlob(blob, 'mel-' + state.room + '.png');
+      showToast('Буфер недоступен, PNG скачан');
+    }
+  }
+
+  async function downloadPng()
+  {
+    const blob = await canvasBlob(exportCanvas());
+    downloadBlob(blob, 'mel-' + state.room + '.png');
+    showToast('PNG сохранён');
+  }
+
+  async function copyMirror()
+  {
+    const url = location.origin + location.pathname + '?room=' + encodeURIComponent(state.room) + '&view=1';
+    try
+    {
+      await navigator.clipboard.writeText(url);
+      showToast('Ссылка зеркала скопирована');
+    }
+    catch (_err)
+    {
+      showToast(url);
+    }
+  }
+
+  function bindUi()
+  {
+    document.querySelectorAll('.swatch').forEach((button) =>
+    {
+      button.addEventListener('click', () =>
+      {
+        state.color = button.dataset.color;
+        document.querySelectorAll('.swatch').forEach((item) => item.classList.toggle('active', item === button));
+        setTool('draw');
+      });
+    });
+
+    document.querySelectorAll('.width-btn').forEach((button) =>
+    {
+      button.addEventListener('click', () =>
+      {
+        state.width = Number(button.dataset.width);
+        document.querySelectorAll('.width-btn').forEach((item) => item.classList.toggle('active', item === button));
+        setTool('draw');
+      });
+    });
+
+    ui.eraseBtn.addEventListener('click', () => setTool(state.tool === 'erase' ? 'draw' : 'erase'));
+    ui.handBtn.addEventListener('click', () => setTool(state.tool === 'hand' ? 'draw' : 'hand'));
+    ui.gridBtn.addEventListener('click', () =>
+    {
+      state.grid = !state.grid;
+      ui.gridBtn.classList.toggle('active', state.grid);
+      requestRender();
+    });
+
+    ui.undoBtn.addEventListener('click', () => send({ type: 'undo' }));
+    ui.redoBtn.addEventListener('click', () => send({ type: 'redo' }));
+    document.getElementById('clearBtn').addEventListener('click', () =>
+    {
+      ui.confirmClear.classList.remove('hidden');
+    });
+    document.getElementById('confirmClearNo').addEventListener('click', () =>
+    {
+      ui.confirmClear.classList.add('hidden');
+    });
+    document.getElementById('confirmClearYes').addEventListener('click', () =>
+    {
+      ui.confirmClear.classList.add('hidden');
+      send({ type: 'clear' });
+    });
+
+    document.getElementById('copyBtn').addEventListener('click', () =>
+    {
+      copyPng().catch(() => showToast('Не удалось скопировать'));
+    });
+    document.getElementById('pngBtn').addEventListener('click', () =>
+    {
+      downloadPng().catch(() => showToast('Не удалось сохранить PNG'));
+    });
+    document.getElementById('mirrorBtn').addEventListener('click', () =>
+    {
+      copyMirror();
+    });
+
+    document.getElementById('resetViewBtn').addEventListener('click', resetView);
+    document.getElementById('fitAllBtn').addEventListener('click', fitAll);
+    document.getElementById('viewerFitBtn').addEventListener('click', fitAll);
+
+    ui.hideToolbarBtn.addEventListener('click', () =>
+    {
+      ui.toolbar.classList.add('hidden');
+      ui.showToolbarBtn.classList.remove('hidden');
+    });
+    ui.showToolbarBtn.addEventListener('click', () =>
+    {
+      ui.toolbar.classList.remove('hidden');
+      ui.showToolbarBtn.classList.add('hidden');
+    });
+
+    ui.followToggle.addEventListener('change', () =>
+    {
+      state.follow = ui.followToggle.checked;
+      if (state.follow)
+      {
+        applyPresenterView();
+      }
+    });
+  }
+
+  function bindCanvas()
+  {
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+    canvas.addEventListener('wheel', (event) =>
+    {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.08 : 1 / 1.08;
+      const next = Geo.zoomAt(state.panX, state.panY, state.scale, event.clientX, event.clientY, state.scale * factor);
+      state.scale = next.scale;
+      state.panX = next.panX;
+      state.panY = next.panY;
+      if (viewMode)
+      {
+        state.follow = false;
+        ui.followToggle.checked = false;
+      }
+      scheduleViewportSend();
+      requestRender();
+    }, { passive: false });
+  }
+
+  function bindKeys()
+  {
+    window.addEventListener('keydown', (event) =>
+    {
+      if (event.code === 'Space')
+      {
+        spaceDown = true;
+        event.preventDefault();
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z')
+      {
+        event.preventDefault();
+        send({ type: event.shiftKey ? 'redo' : 'undo' });
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y')
+      {
+        event.preventDefault();
+        send({ type: 'redo' });
+      }
+    });
+    window.addEventListener('keyup', (event) =>
+    {
+      if (event.code === 'Space')
+      {
+        spaceDown = false;
+      }
+    });
+  }
+
+  function setupMode()
+  {
+    if (viewMode)
+    {
+      document.body.classList.add('viewer');
+      ui.toolbar.classList.add('hidden');
+      ui.viewerBar.classList.remove('hidden');
+      document.title = 'Мел — зеркало';
+    }
+  }
+
+  window.MelBoard = {
+    getState()
+    {
+      return {
+        room: state.room,
+        strokes: state.strokes,
+        scale: state.scale,
+        panX: state.panX,
+        panY: state.panY,
+        tool: state.tool,
+        grid: state.grid,
+        current: state.current,
+        viewMode,
+        follow: state.follow,
+        connected: state.connected
+      };
+    },
+    exportCanvas,
+    fitAll,
+    resetView
+  };
+
+  window.addEventListener('resize', resize);
+  setupMode();
+  bindUi();
+  bindCanvas();
+  bindKeys();
+  resize();
+  connect();
+})();

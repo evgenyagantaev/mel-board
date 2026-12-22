@@ -1,0 +1,21 @@
+{
+  "name": "mel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mel chalkboard for tablet drawing and Google Meet mirroring",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/geometry.test.js test/sync.test.js test/ui.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^26.3.0"
+  }
+}

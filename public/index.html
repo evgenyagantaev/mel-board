@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#161b18">
+  <title>Мел</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="board" aria-label="Меловая доска"></canvas>
+
+  <div id="zoomChip" class="zoom-chip">
+    <span id="zoomLabel">100%</span>
+    <button type="button" id="resetViewBtn">Сброс вида</button>
+    <button type="button" id="fitAllBtn">Поместить всё</button>
+  </div>
+
+  <div id="statusChip" class="status-chip">нет связи</div>
+
+  <div id="viewerBar" class="viewer-bar hidden">
+    <strong>Зеркало</strong>
+    <label class="follow-toggle">
+      <input type="checkbox" id="followToggle" checked>
+      Следить за планшетом
+    </label>
+    <button type="button" id="viewerFitBtn">Поместить всё</button>
+  </div>
+
+  <div id="toolbar" class="toolbar">
+    <div class="brand">Мел</div>
+
+    <div class="group" role="group" aria-label="Цвет мела">
+      <button type="button" class="swatch active" data-color="#f5f5f0" style="--swatch:#f5f5f0" aria-label="Белый мел"></button>
+      <button type="button" class="swatch" data-color="#ffe066" style="--swatch:#ffe066" aria-label="Жёлтый мел"></button>
+      <button type="button" class="swatch" data-color="#66d9ff" style="--swatch:#66d9ff" aria-label="Голубой мел"></button>
+      <button type="button" class="swatch" data-color="#ff7aa2" style="--swatch:#ff7aa2" aria-label="Розовый мел"></button>
+    </div>
+
+    <div class="group" role="group" aria-label="Толщина">
+      <button type="button" class="tool width-btn" data-width="2.4" aria-label="Тонкий"><span class="width-dot thin"></span>тонкий</button>
+      <button type="button" class="tool width-btn active" data-width="4.6" aria-label="Средний"><span class="width-dot mid"></span>средний</button>
+      <button type="button" class="tool width-btn" data-width="8.2" aria-label="Жирный"><span class="width-dot thick"></span>жирный</button>
+    </div>
+
+    <div class="group">
+      <button type="button" class="tool" id="eraseBtn">Ластик</button>
+      <button type="button" class="tool" id="handBtn">Рука</button>
+      <button type="button" class="tool" id="gridBtn">Сетка</button>
+    </div>
+
+    <div class="group">
+      <button type="button" class="tool" id="undoBtn">Отмена</button>
+      <button type="button" class="tool" id="redoBtn">Повтор</button>
+      <button type="button" class="tool" id="clearBtn">Очистить</button>
+    </div>
+
+    <div class="group">
+      <button type="button" class="tool primary" id="copyBtn">В буфер</button>
+      <button type="button" class="tool" id="pngBtn">PNG</button>
+      <button type="button" class="tool" id="mirrorBtn">Зеркало</button>
+    </div>
+
+    <button type="button" class="tool hide-btn" id="hideToolbarBtn">Скрыть</button>
+  </div>
+
+  <button type="button" id="showToolbarBtn" class="show-toolbar hidden">Меню</button>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <div id="confirmClear" class="modal hidden">
+    <div class="modal-card">
+      <p>Очистить доску?</p>
+      <div class="modal-actions">
+        <button type="button" id="confirmClearNo">Нет</button>
+        <button type="button" id="confirmClearYes" class="primary">Да</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/geometry.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

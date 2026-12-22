@@ -1,0 +1,45 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Geo = require('../lib/geometry');
+
+test('pinch zoom stays anchored and pans with the midpoint', () =>
+{
+  const start = { panX: 100, panY: 80, scale: 1 };
+  const prevMid = { x: 200, y: 180 };
+  const nextMid = { x: 240, y: 210 };
+  const world = Geo.screenToWorld(prevMid.x, prevMid.y, start.panX, start.panY, start.scale);
+  const next = Geo.applyPinch(start.panX, start.panY, start.scale, prevMid, nextMid, 80, 160);
+
+  assert.equal(next.scale, 2);
+  const mapped = Geo.worldToScreen(world.x, world.y, next.panX, next.panY, next.scale);
+  assert.ok(Math.abs(mapped.x - nextMid.x) < 1e-9);
+  assert.ok(Math.abs(mapped.y - nextMid.y) < 1e-9);
+});
+
+test('zoom is clamped between 0.25 and 6', () =>
+{
+  assert.equal(Geo.clampScale(0.01), 0.25);
+  assert.equal(Geo.clampScale(20), 6);
+  const zoomed = Geo.zoomAt(0, 0, 5, 10, 10, 40);
+  assert.equal(zoomed.scale, 6);
+});
+
+test('nascent stroke is cancelled for a quick second finger', () =>
+{
+  assert.equal(Geo.shouldCancelNascentStroke(1000, 1050, 40, 8), true);
+  assert.equal(Geo.shouldCancelNascentStroke(1000, 1200, 4, 8), true);
+  assert.equal(Geo.shouldCancelNascentStroke(1000, 1200, 40, 2), true);
+  assert.equal(Geo.shouldCancelNascentStroke(1000, 1200, 40, 8), false);
+});
+
+test('fit all keeps content inside the viewport', () =>
+{
+  const bounds = { minX: -100, minY: -50, maxX: 300, maxY: 150 };
+  const fitted = Geo.fitBounds(bounds, 800, 600, 40);
+  const a = Geo.worldToScreen(bounds.minX, bounds.minY, fitted.panX, fitted.panY, fitted.scale);
+  const b = Geo.worldToScreen(bounds.maxX, bounds.maxY, fitted.panX, fitted.panY, fitted.scale);
+  assert.ok(a.x >= 39);
+  assert.ok(a.y >= 39);
+  assert.ok(b.x <= 761);
+  assert.ok(b.y <= 561);
+});
