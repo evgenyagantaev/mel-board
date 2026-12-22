@@ -46,21 +46,24 @@ test('adaptive grid spacing grows when zoomed far out', () =>
   assert.ok(Geo.adaptiveGridSpacing(0.02, 32) * 0.02 >= 16);
 });
 
-test('world grid size clamps and render step thins by 2^n when zoomed out', () =>
+test('grid percent maps to world size; render step thins by 2^n when zoomed out', () =>
 {
-  assert.equal(Geo.clampGridSize(8), Geo.GRID_SIZE_MIN);
-  assert.equal(Geo.clampGridSize(400), Geo.GRID_SIZE_MAX);
-  assert.equal(Geo.clampGridSize(40), 40);
-  assert.equal(Geo.gridRenderStep(40, 1, 8), 40);
-  assert.equal(Geo.gridRenderStep(40, 0.5, 8), 40);
-  // 40 * 0.1 = 4px < 8 → step 80; 40 * 0.02 = 0.8 → keep doubling.
-  assert.equal(Geo.gridRenderStep(40, 0.1, 8), 80);
-  const far = Geo.gridRenderStep(40, 0.02, 8);
-  assert.ok(far >= 40);
-  assert.equal(far % 40, 0);
+  assert.equal(Geo.GRID_UNIT_100, 256);
+  assert.equal(Geo.clampGridPercent(0), 5);
+  assert.equal(Geo.clampGridPercent(100), 100);
+  assert.equal(Geo.clampGridPercent(203), 200);
+  assert.equal(Geo.clampGridPercent(97), 95);
+  assert.equal(Geo.gridSizeFromPercent(100), 256);
+  assert.equal(Geo.gridSizeFromPercent(50), 128);
+  assert.equal(Geo.gridSizeFromPercent(200), 512);
+  assert.equal(Geo.gridSizeFromPercent(5), 12.8);
+  assert.equal(Geo.gridRenderStep(256, 1, 8), 256);
+  // 256 * 0.02 = 5.12px < 8 → step 512.
+  assert.equal(Geo.gridRenderStep(256, 0.02, 8), 512);
+  const far = Geo.gridRenderStep(12.8, 0.02, 8);
+  assert.ok(far >= 12.8);
+  assert.ok(Math.abs((far / 12.8) % 1) < 1e-9);
   assert.ok(far * 0.02 >= 8);
-  // Thinned lines still sit on the true lattice.
-  assert.equal(far / 40 % 1, 0);
 });
 
 test('nascent stroke is cancelled for a quick second finger', () =>

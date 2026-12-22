@@ -267,7 +267,7 @@ test('bare root URL joins shared main room for editor and mirror', async () =>
   }
 });
 
-test('world grid locks to drawing under zoom; size change does not move strokes; not dirty/export', async () =>
+test('world grid percent control; on by default; size change does not move strokes; not dirty/export', async () =>
 {
   const port = 4124;
   const child = await startServer(port);
@@ -279,7 +279,18 @@ test('world grid locks to drawing under zoom; size change does not move strokes;
     await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
     await page.goto('http://127.0.0.1:' + port + '/?room=uigrid1', { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.MelBoard, { timeout: 5000 });
-    await page.evaluate(() => localStorage.removeItem('mel-v2:grid-prefs'));
+    await page.evaluate(() =>
+    {
+      localStorage.removeItem('mel-v2:grid-prefs');
+      localStorage.removeItem('mel-v2:grid-prefs-v2');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+
+    const atStart = await page.evaluate(() => window.MelBoard.getState());
+    assert.equal(atStart.grid, true);
+    assert.equal(atStart.gridPercent, 100);
+    assert.equal(atStart.gridSize, 256);
 
     await page.mouse.move(300, 280);
     await page.mouse.down();
@@ -296,19 +307,19 @@ test('world grid locks to drawing under zoom; size change does not move strokes;
         panY: st.panY,
         stroke0: st.strokes[0].points[0],
         dirty: st.dirty,
-        localEditVersion: st.localEditVersion
+        localEditVersion: st.localEditVersion,
+        gridPercent: st.gridPercent
       };
     });
 
-    await page.click('#gridBtn');
-    await page.waitForFunction(() => window.MelBoard.getState().grid === true, { timeout: 2000 });
     await page.click('#gridBiggerBtn');
-    await page.waitForFunction(() => window.MelBoard.getState().gridSize > 40, { timeout: 2000 });
+    await page.waitForFunction(() => window.MelBoard.getState().gridPercent === 105, { timeout: 2000 });
 
     const afterSize = await page.evaluate(() =>
     {
       const st = window.MelBoard.getState();
       return {
+        gridPercent: st.gridPercent,
         gridSize: st.gridSize,
         scale: st.scale,
         panX: st.panX,
@@ -316,11 +327,13 @@ test('world grid locks to drawing under zoom; size change does not move strokes;
         stroke0: st.strokes[0].points[0],
         dirty: st.dirty,
         localEditVersion: st.localEditVersion,
-        prefs: JSON.parse(localStorage.getItem('mel-v2:grid-prefs') || '{}')
+        label: document.getElementById('gridSizeLabel').textContent,
+        prefs: JSON.parse(localStorage.getItem('mel-v2:grid-prefs-v2') || '{}')
       };
     });
-    // −/+ changes world cell size only — drawing transform and strokes stay put.
-    assert.ok(afterSize.gridSize > 40);
+    assert.equal(afterSize.gridPercent, 105);
+    assert.ok(Math.abs(afterSize.gridSize - 268.8) < 1e-6);
+    assert.equal(afterSize.label, '105%');
     assert.equal(afterSize.scale, before.scale);
     assert.equal(afterSize.panX, before.panX);
     assert.equal(afterSize.panY, before.panY);
@@ -328,9 +341,17 @@ test('world grid locks to drawing under zoom; size change does not move strokes;
     assert.equal(afterSize.stroke0.y, before.stroke0.y);
     assert.equal(afterSize.localEditVersion, before.localEditVersion);
     assert.equal(afterSize.dirty, before.dirty);
-    assert.equal(afterSize.prefs.gridSize, afterSize.gridSize);
+    assert.equal(afterSize.prefs.gridPercent, 105);
 
-    // Zoom changes scale; world gridSize stays; a world lattice point maps with pan/scale.
+    // Toggle off mid-session, reload — grid must be on again; percent remembered.
+    await page.click('#gridBtn');
+    await page.waitForFunction(() => window.MelBoard.getState().grid === false, { timeout: 2000 });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+    const afterReload = await page.evaluate(() => window.MelBoard.getState());
+    assert.equal(afterReload.grid, true);
+    assert.equal(afterReload.gridPercent, 105);
+
     const lock = await page.evaluate(() =>
     {
       const Geo = window.MelGeometry;
@@ -349,16 +370,14 @@ test('world grid locks to drawing under zoom; size change does not move strokes;
       const st2 = window.MelBoard.getState();
       const afterZoom = Geo.worldToScreen(worldX, worldY, st2.panX, st2.panY, st2.scale);
       return {
-        gridSizeSame: st2.gridSize === cell,
+        gridPercentSame: st2.gridPercent === st.gridPercent,
         scaleGrew: st2.scale > st.scale,
-        // After zoom-at-cursor, the world lattice point under the cursor stays;
-        // for an off-cursor lattice point, screen pos changes locked with drawing.
         mappedWithScale: Math.abs(
           (afterZoom.x - st2.panX) / st2.scale - (beforeZoom.x - st.panX) / st.scale
         ) < 1e-6
       };
     });
-    assert.equal(lock.gridSizeSame, true);
+    assert.equal(lock.gridPercentSame, true);
     assert.equal(lock.scaleGrew, true);
     assert.equal(lock.mappedWithScale, true);
 

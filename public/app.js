@@ -8,8 +8,7 @@
   const META_POLL_MS = 1000;
   const MAX_EXPORT_EDGE = 2400;
   const STORAGE_KEY = 'mel-v2';
-  const GRID_PREFS_KEY = 'mel-v2:grid-prefs';
-  const GRID_SIZE_STEP = 8;
+  const GRID_PREFS_KEY = 'mel-v2:grid-prefs-v2';
   const GRID_LINE = 'rgba(120, 170, 210, 0.28)';
 
   const canvas = document.getElementById('board');
@@ -25,8 +24,8 @@
     tool: 'draw',
     color: COLORS[0],
     width: WIDTHS[1],
-    grid: false,
-    gridSize: Geo.GRID_SIZE_DEFAULT,
+    grid: true,
+    gridPercent: Geo.GRID_PERCENT_DEFAULT,
     scale: 1,
     panX: 0,
     panY: 0,
@@ -181,13 +180,18 @@
     return STORAGE_KEY + ':' + state.room + (viewMode ? ':view' : ':edit');
   }
 
+  function gridWorldSize()
+  {
+    return Geo.gridSizeFromPercent(state.gridPercent);
+  }
+
   function persistGridPrefs()
   {
     try
     {
+      // Only remember percent — grid is always on at each page load.
       localStorage.setItem(GRID_PREFS_KEY, JSON.stringify({
-        grid: state.grid,
-        gridSize: state.gridSize
+        gridPercent: state.gridPercent
       }));
     }
     catch (_err)
@@ -197,6 +201,8 @@
 
   function restoreGridPrefs()
   {
+    state.grid = true;
+    state.gridPercent = Geo.GRID_PERCENT_DEFAULT;
     try
     {
       const raw = localStorage.getItem(GRID_PREFS_KEY);
@@ -205,10 +211,9 @@
         return;
       }
       const data = JSON.parse(raw);
-      state.grid = !!data.grid;
-      if (data.gridSize != null)
+      if (data.gridPercent != null)
       {
-        state.gridSize = Geo.clampGridSize(data.gridSize);
+        state.gridPercent = Geo.clampGridPercent(data.gridPercent);
       }
     }
     catch (_err)
@@ -225,35 +230,34 @@
     }
     if (ui.gridSizeLabel)
     {
-      ui.gridSizeLabel.textContent = String(state.gridSize);
+      ui.gridSizeLabel.textContent = state.gridPercent + '%';
     }
     if (ui.gridSmallerBtn)
     {
-      ui.gridSmallerBtn.disabled = state.gridSize <= Geo.GRID_SIZE_MIN;
+      ui.gridSmallerBtn.disabled = state.gridPercent <= Geo.GRID_PERCENT_MIN;
     }
     if (ui.gridBiggerBtn)
     {
-      ui.gridBiggerBtn.disabled = state.gridSize >= Geo.GRID_SIZE_MAX;
+      ui.gridBiggerBtn.disabled = state.gridPercent >= Geo.GRID_PERCENT_MAX;
     }
   }
 
   function setGridEnabled(on)
   {
     state.grid = !!on;
-    persistGridPrefs();
     updateGridUi();
     requestRender();
   }
 
-  function setGridSize(size)
+  function setGridPercent(percent)
   {
-    const next = Geo.clampGridSize(size);
-    if (next === state.gridSize)
+    const next = Geo.clampGridPercent(percent);
+    if (next === state.gridPercent)
     {
       updateGridUi();
       return;
     }
-    state.gridSize = next;
+    state.gridPercent = next;
     persistGridPrefs();
     updateGridUi();
     requestRender();
@@ -327,12 +331,6 @@
       {
         state.panY = data.panY;
       }
-      // Migrate legacy per-room grid flag once into device prefs if unset.
-      if (typeof data.grid === 'boolean' && !localStorage.getItem(GRID_PREFS_KEY))
-      {
-        state.grid = !!data.grid;
-        persistGridPrefs();
-      }
     }
     catch (_err)
     {
@@ -390,7 +388,7 @@
   // at low zoom draw every 2^n-th line so on-screen spacing stays >= ~8px.
   function paintWorldGrid(target)
   {
-    const cell = Geo.clampGridSize(state.gridSize);
+    const cell = gridWorldSize();
     const step = Geo.gridRenderStep(cell, state.scale, 8);
     const viewW = window.innerWidth;
     const viewH = window.innerHeight;
@@ -1367,14 +1365,14 @@
     {
       ui.gridSmallerBtn.addEventListener('click', () =>
       {
-        setGridSize(state.gridSize - GRID_SIZE_STEP);
+        setGridPercent(state.gridPercent - Geo.GRID_PERCENT_STEP);
       });
     }
     if (ui.gridBiggerBtn)
     {
       ui.gridBiggerBtn.addEventListener('click', () =>
       {
-        setGridSize(state.gridSize + GRID_SIZE_STEP);
+        setGridPercent(state.gridPercent + Geo.GRID_PERCENT_STEP);
       });
     }
     ui.undoBtn.addEventListener('click', performUndo);
@@ -1472,7 +1470,8 @@
         panY: state.panY,
         tool: state.tool,
         grid: state.grid,
-        gridSize: state.gridSize,
+        gridPercent: state.gridPercent,
+        gridSize: gridWorldSize(),
         current: state.current,
         viewMode,
         connected: state.connected,
@@ -1491,7 +1490,7 @@
       };
     },
     setGridEnabled,
-    setGridSize,
+    setGridPercent,
     async sendNow()
     {
       const result = await sendViewportSnapshot();

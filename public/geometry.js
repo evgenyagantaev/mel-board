@@ -152,14 +152,35 @@
     return spacing;
   }
 
-  const GRID_SIZE_MIN = 16;
-  const GRID_SIZE_MAX = 128;
-  const GRID_SIZE_DEFAULT = 40;
+  // 100% cell size = 256 world units; UI uses percent 5–200 step 5.
+  const GRID_UNIT_100 = 256;
+  const GRID_PERCENT_MIN = 5;
+  const GRID_PERCENT_MAX = 200;
+  const GRID_PERCENT_STEP = 5;
+  const GRID_PERCENT_DEFAULT = 100;
+  const GRID_SIZE_MIN = GRID_UNIT_100 * GRID_PERCENT_MIN / 100;
+  const GRID_SIZE_MAX = GRID_UNIT_100 * GRID_PERCENT_MAX / 100;
+  const GRID_SIZE_DEFAULT = GRID_UNIT_100;
+
+  function clampGridPercent(percent)
+  {
+    const n = Math.round(Number(percent) / GRID_PERCENT_STEP) * GRID_PERCENT_STEP;
+    if (!Number.isFinite(n))
+    {
+      return GRID_PERCENT_DEFAULT;
+    }
+    return Math.min(GRID_PERCENT_MAX, Math.max(GRID_PERCENT_MIN, n));
+  }
+
+  function gridSizeFromPercent(percent)
+  {
+    return GRID_UNIT_100 * clampGridPercent(percent) / 100;
+  }
 
   function clampGridSize(size)
   {
-    const n = Math.round(Number(size));
-    if (!Number.isFinite(n))
+    const n = Number(size);
+    if (!Number.isFinite(n) || n <= 0)
     {
       return GRID_SIZE_DEFAULT;
     }
@@ -313,9 +334,16 @@
     strokeBounds,
     fitBounds,
     adaptiveGridSpacing,
+    GRID_UNIT_100,
+    GRID_PERCENT_MIN,
+    GRID_PERCENT_MAX,
+    GRID_PERCENT_STEP,
+    GRID_PERCENT_DEFAULT,
     GRID_SIZE_MIN,
     GRID_SIZE_MAX,
     GRID_SIZE_DEFAULT,
+    clampGridPercent,
+    gridSizeFromPercent,
     clampGridSize,
     screenGridPhase,
     gridRenderStep,
