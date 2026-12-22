@@ -3,8 +3,12 @@
   const Geo = window.MelGeometry;
   const COLORS = ['#f5f5f0', '#ffe066', '#66d9ff', '#ff7aa2'];
   const WIDTHS = [2.4, 4.6, 8.2];
-  const BOARD = '#161b18';
+  const BOARD = '#141916';
   const DEFAULT_ROOM = 'main';
+  const SYNC_IDLE_MS = 1000;
+  const META_POLL_MS = 1000;
+  const MAX_EXPORT_EDGE = 2400;
+  const STORAGE_KEY = 'mel-v2';
 
   const canvas = document.getElementById('board');
   const ctx = canvas.getContext('2d', { alpha: false });
@@ -15,7 +19,6 @@
     room: ensureRoom(),
     clientId: makeId(),
     strokes: [],
-    liveRemote: new Map(),
     current: null,
     tool: 'draw',
     color: COLORS[0],
@@ -24,53 +27,32 @@
     scale: 1,
     panX: 0,
     panY: 0,
-    follow: true,
-    presenterView: null,
-    canUndo: false,
-    canRedo: false,
-    connected: false
+    connected: false,
+    localEditVersion: 0,
+    lastUploadedEditVersion: -1,
+    lastSeenRemoteVersion: 0,
+    remoteImage: null,
+    remoteMeta: null,
+    pointerDown: false,
+    uploading: false
   };
 
-  const pointers = new Map();
-  let gesture = null;
-  let spaceDown = false;
+  let undoStack = [];
+  let redoStack = [];
+  let dpr = 1;
+  let renderQueued = false;
+  let toastTimer = 0;
+  let syncTimer = 0;
+  let pollTimer = 0;
+  let eventSource = null;
   let drawSession = null;
   let eraseSession = null;
   let panSession = null;
   let pinchSession = null;
+  let gesture = null;
+  let spaceDown = false;
   let ignoreDrawUntilUp = false;
-  let renderQueued = false;
-  let socket = null;
-  let eventSource = null;
-  let reconnectTimer = 0;
-  let liveTimer = 0;
-  let viewTimer = 0;
-  let toastTimer = 0;
-  let snapshotTimer = 0;
-  let dpr = 1;
-  let wsFailCount = 0;
-  let awaitingSnapshot = false;
-  let localRedo = [];
-  let drawSeq = 0;
-  let lastRev = 0;
-  let resyncInFlight = false;
-  let resyncTimer = 0;
-  let liveReconcileTimer = 0;
-  let outboundFlushTimer = 0;
-  let httpChain = Promise.resolve();
-  const pendingAcks = new Map();
-  const outboundQueue = [];
-  const ACK_RETRY_MS = 700;
-  const ACK_MAX_ATTEMPTS = 40;
-  const SNAPSHOT_TIMEOUT_MS = 2000;
-  const LIVE_END_GRACE_MS = 1200;
-  const syncDebug = {
-    lastCommitPoints: [],
-    lastWirePoints: [],
-    droppedCancel: 0,
-    pointerCancels: 0,
-    transport: null
-  };
+  const pointers = new Map();
 
   const ui = {
     toolbar: document.getElementById('toolbar'),
@@ -107,138 +89,17 @@
     }
     if (params.has('room'))
     {
-      params.delete('room');
-      const query = params.toString();
-      history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+      showToast('Некорректный room — открыта main');
     }
+    const query = new URLSearchParams(location.search);
+    query.delete('room');
+    if (viewMode)
+    {
+      query.set('view', '1');
+    }
+    const q = query.toString();
+    history.replaceState(null, '', location.pathname + (q ? '?' + q : ''));
     return DEFAULT_ROOM;
-  }
-
-  function resize()
-  {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    canvas.width = Math.max(1, Math.round(w * dpr));
-    canvas.height = Math.max(1, Math.round(h * dpr));
-    canvas.style.width = w + 'px';
-    canvas.style.height = h + 'px';
-    if (state.panX === 0 && state.panY === 0 && state.scale === 1 && state.strokes.length === 0)
-    {
-      state.panX = w / 2;
-      state.panY = h / 2;
-    }
-    requestRender();
-  }
-
-  function requestRender()
-  {
-    if (renderQueued)
-    {
-      return;
-    }
-    renderQueued = true;
-    requestAnimationFrame(render);
-  }
-
-  function drawStroke(target, stroke)
-  {
-    const points = stroke.points;
-    if (!points || points.length === 0)
-    {
-      return;
-    }
-    target.strokeStyle = stroke.color;
-    target.fillStyle = stroke.color;
-    target.lineWidth = stroke.width;
-    target.lineCap = 'round';
-    target.lineJoin = 'round';
-    target.globalAlpha = 0.94;
-
-    if (points.length === 1)
-    {
-      target.beginPath();
-      target.arc(points[0].x, points[0].y, stroke.width / 2, 0, Math.PI * 2);
-      target.fill();
-      target.globalAlpha = 1;
-      return;
-    }
-
-    target.beginPath();
-    target.moveTo(points[0].x, points[0].y);
-    if (points.length === 2)
-    {
-      target.lineTo(points[1].x, points[1].y);
-    }
-    else
-    {
-      for (let i = 1; i < points.length - 1; i++)
-      {
-        const midX = (points[i].x + points[i + 1].x) / 2;
-        const midY = (points[i].y + points[i + 1].y) / 2;
-        target.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
-      }
-      const last = points[points.length - 1];
-      target.lineTo(last.x, last.y);
-    }
-    target.stroke();
-    target.globalAlpha = 1;
-  }
-
-  function drawGrid(target, viewW, viewH)
-  {
-    const spacing = 32;
-    const topLeft = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
-    const bottomRight = Geo.screenToWorld(viewW, viewH, state.panX, state.panY, state.scale);
-    const startX = Math.floor(topLeft.x / spacing) * spacing;
-    const startY = Math.floor(topLeft.y / spacing) * spacing;
-    const radius = Math.max(0.7, 1.15 / state.scale);
-    target.fillStyle = 'rgba(245, 245, 240, 0.16)';
-    for (let x = startX; x <= bottomRight.x; x += spacing)
-    {
-      for (let y = startY; y <= bottomRight.y; y += spacing)
-      {
-        target.beginPath();
-        target.arc(x, y, radius, 0, Math.PI * 2);
-        target.fill();
-      }
-    }
-  }
-
-  function render()
-  {
-    renderQueued = false;
-    const viewW = window.innerWidth;
-    const viewH = window.innerHeight;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = BOARD;
-    ctx.fillRect(0, 0, viewW, viewH);
-    ctx.save();
-    ctx.translate(state.panX, state.panY);
-    ctx.scale(state.scale, state.scale);
-    if (state.grid)
-    {
-      drawGrid(ctx, viewW, viewH);
-    }
-    for (const stroke of state.strokes)
-    {
-      drawStroke(ctx, stroke);
-    }
-    for (const stroke of state.liveRemote.values())
-    {
-      drawStroke(ctx, stroke);
-    }
-    if (state.current)
-    {
-      drawStroke(ctx, state.current);
-    }
-    ctx.restore();
-    ui.zoomLabel.textContent = Math.round(state.scale * 100) + '%';
-  }
-
-  function worldFromEvent(event)
-  {
-    return Geo.screenToWorld(event.clientX, event.clientY, state.panX, state.panY, state.scale);
   }
 
   function setStatus(text, ok)
@@ -255,732 +116,484 @@
     toastTimer = setTimeout(() => ui.toast.classList.add('hidden'), 2200);
   }
 
-  function wireStroke(stroke)
+  function syncHistoryButtons()
   {
-    // Send the full point path. Aggressive RDP (epsilon ~1+) was collapsing
-    // real handwriting curves to 1–2 points on the mirror while the tablet
-    // kept the dense local stroke — the exact "ошмётки" failure mode.
-    const points = Array.isArray(stroke.points) ? stroke.points.slice(0, 2500) : [];
-    const wire = {
-      id: stroke.id,
-      color: stroke.color,
-      width: stroke.width,
-      type: 'chalk',
-      points
-    };
-    if (typeof stroke.seq === 'number' && Number.isFinite(stroke.seq))
-    {
-      wire.seq = stroke.seq;
-    }
-    return wire;
+    ui.undoBtn.disabled = undoStack.length === 0;
+    ui.redoBtn.disabled = redoStack.length === 0;
   }
 
-  function strokeSeq(stroke, fallbackIndex)
+  function markLocalEdit()
   {
-    if (stroke && typeof stroke.seq === 'number' && Number.isFinite(stroke.seq))
-    {
-      return stroke.seq;
-    }
-    return typeof fallbackIndex === 'number' ? fallbackIndex : 0;
-  }
-
-  function compareStrokeSeq(a, b)
-  {
-    const aSeq = strokeSeq(a, 0);
-    const bSeq = strokeSeq(b, 0);
-    if (aSeq !== bSeq)
-    {
-      return aSeq - bSeq;
-    }
-    return String(a && a.id || '').localeCompare(String(b && b.id || ''));
-  }
-
-  function sortStrokesBySeq(strokes)
-  {
-    strokes.sort(compareStrokeSeq);
-    return strokes;
-  }
-
-  function indexOfLatestStroke(strokes)
-  {
-    if (!strokes.length)
-    {
-      return -1;
-    }
-    let bestIdx = strokes.length - 1;
-    let bestSeq = -Infinity;
-    for (let i = 0; i < strokes.length; i++)
-    {
-      const seq = strokeSeq(strokes[i], i);
-      if (seq > bestSeq || (seq === bestSeq && i >= bestIdx))
-      {
-        bestSeq = seq;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
-  }
-
-  function rememberDrawSeq(stroke)
-  {
-    if (stroke && typeof stroke.seq === 'number' && stroke.seq > drawSeq)
-    {
-      drawSeq = stroke.seq;
-    }
-  }
-
-  function flushOutbound()
-  {
-    if (!outboundQueue.length)
-    {
-      return;
-    }
-    const queued = outboundQueue.splice(0, outboundQueue.length);
-    for (const message of queued)
-    {
-      dispatchSend(message);
-    }
-  }
-
-  function scheduleOutboundFlush()
-  {
-    if (outboundFlushTimer)
-    {
-      return;
-    }
-    outboundFlushTimer = setTimeout(() =>
-    {
-      outboundFlushTimer = 0;
-      if (state.connected)
-      {
-        flushOutbound();
-      }
-    }, 400);
-  }
-
-  function postHttpMessage(message)
-  {
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 8000) : 0;
-    return fetch('/api/message', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        room: state.room,
-        client: state.clientId,
-        message
-      }),
-      signal: controller ? controller.signal : undefined
-    }).then((res) =>
-    {
-      if (!res.ok)
-      {
-        outboundQueue.push(message);
-        scheduleOutboundFlush();
-        throw new Error('http_' + res.status);
-      }
-    }).catch((err) =>
-    {
-      if (!(err && String(err.message || '').indexOf('http_') === 0))
-      {
-        outboundQueue.push(message);
-        scheduleOutboundFlush();
-      }
-      throw err;
-    }).finally(() =>
-    {
-      if (timer)
-      {
-        clearTimeout(timer);
-      }
-    });
-  }
-
-  function dispatchSend(message)
-  {
-    if (socket && socket.readyState === 1)
-    {
-      try
-      {
-        socket.send(JSON.stringify(message));
-        return true;
-      }
-      catch (_err)
-      {
-        outboundQueue.push(message);
-        scheduleOutboundFlush();
-        return false;
-      }
-    }
-    if (eventSource)
-    {
-      // Serialize POSTs so live cannot race ahead of / behind its stroke commit.
-      httpChain = httpChain.then(() => postHttpMessage(message), () => postHttpMessage(message));
-      return true;
-    }
-    outboundQueue.push(message);
-    scheduleOutboundFlush();
-    return false;
-  }
-
-  function send(message)
-  {
-    dispatchSend(message);
-  }
-
-  function requestResync()
-  {
-    if (resyncInFlight)
-    {
-      return;
-    }
-    resyncInFlight = true;
-    send({ type: 'resync' });
-    clearTimeout(resyncTimer);
-    resyncTimer = setTimeout(() =>
-    {
-      resyncInFlight = false;
-      resyncTimer = 0;
-    }, 1500);
-  }
-
-  function noteRev(message)
-  {
-    if (!message || typeof message.rev !== 'number' || !Number.isFinite(message.rev))
-    {
-      return;
-    }
-    if (lastRev > 0 && message.rev > lastRev + 1)
-    {
-      requestResync();
-    }
-    if (message.rev > lastRev)
-    {
-      lastRev = message.rev;
-    }
-  }
-
-  function scheduleLiveReconcile()
-  {
-    clearTimeout(liveReconcileTimer);
-    liveReconcileTimer = setTimeout(() =>
-    {
-      liveReconcileTimer = 0;
-      const now = Date.now();
-      let needsResync = false;
-      for (const [id, stroke] of state.liveRemote)
-      {
-        if (state.strokes.some((item) => item.id === id))
-        {
-          state.liveRemote.delete(id);
-          continue;
-        }
-        if (stroke && stroke._endedAt && now - stroke._endedAt >= LIVE_END_GRACE_MS)
-        {
-          needsResync = true;
-        }
-        else if (stroke && stroke._seenAt && now - stroke._seenAt >= 3500)
-        {
-          // Live preview never followed by a commit — ask the server.
-          needsResync = true;
-        }
-      }
-      if (needsResync)
-      {
-        requestResync();
-      }
-      requestRender();
-    }, LIVE_END_GRACE_MS);
-  }
-
-  function clearAckTimer(entry)
-  {
-    if (entry && entry.timer)
-    {
-      clearTimeout(entry.timer);
-      entry.timer = 0;
-    }
-  }
-
-  function scheduleAckRetry(id)
-  {
-    const entry = pendingAcks.get(id);
-    if (!entry)
-    {
-      return;
-    }
-    clearAckTimer(entry);
-    const delay = entry.attempts >= ACK_MAX_ATTEMPTS
-      ? Math.min(5000, ACK_RETRY_MS * 4)
-      : ACK_RETRY_MS;
-    entry.timer = setTimeout(() =>
-    {
-      const current = pendingAcks.get(id);
-      if (!current)
-      {
-        return;
-      }
-      // Keep retrying while the stroke is still on the local board. Giving up
-      // left mirrors missing ink that the phone still showed.
-      if (!state.strokes.some((stroke) => stroke && stroke.id === id))
-      {
-        pendingAcks.delete(id);
-        return;
-      }
-      current.attempts += 1;
-      send({ type: 'stroke', stroke: current.wire });
-      scheduleAckRetry(id);
-    }, delay);
-  }
-
-  function queueStrokeCommit(stroke)
-  {
-    const wire = wireStroke(stroke);
-    const prev = pendingAcks.get(stroke.id);
-    clearAckTimer(prev);
-    pendingAcks.set(stroke.id, { wire, attempts: 0, timer: 0 });
-    syncDebug.lastCommitPoints.push(stroke.points.length);
-    syncDebug.lastWirePoints.push(wire.points.length);
-    if (syncDebug.lastCommitPoints.length > 40)
-    {
-      syncDebug.lastCommitPoints.shift();
-      syncDebug.lastWirePoints.shift();
-    }
-    send({ type: 'stroke', stroke: wire });
-    scheduleAckRetry(stroke.id);
-  }
-
-  function markSynced()
-  {
-    awaitingSnapshot = false;
-    clearTimeout(snapshotTimer);
-    snapshotTimer = 0;
-    state.connected = true;
-    setStatus('на связи', true);
-    flushOutbound();
-    for (const [id, entry] of pendingAcks)
-    {
-      send({ type: 'stroke', stroke: entry.wire });
-      scheduleAckRetry(id);
-    }
-  }
-
-  function markDisconnected()
-  {
-    awaitingSnapshot = false;
-    clearTimeout(snapshotTimer);
-    snapshotTimer = 0;
-    state.connected = false;
-    setStatus('нет связи', false);
-  }
-
-  function applySnapshot(message)
-  {
-    resyncInFlight = false;
-    if (typeof message.rev === 'number' && Number.isFinite(message.rev))
-    {
-      lastRev = Math.max(lastRev, message.rev);
-    }
-    const incoming = Array.isArray(message.strokes) ? message.strokes : [];
-    const serverIds = new Set(incoming.map((stroke) => stroke.id));
-    const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id));
-    for (const stroke of incoming)
-    {
-      rememberDrawSeq(stroke);
-    }
-    for (const stroke of unsynced)
-    {
-      rememberDrawSeq(stroke);
-    }
-    // Merge then sort by client draw seq so array order never drives Undo.
-    state.strokes = sortStrokesBySeq(incoming.concat(unsynced));
-    state.liveRemote = new Map();
-    for (const stroke of message.live || [])
-    {
-      if (!serverIds.has(stroke.id))
-      {
-        stroke._seenAt = Date.now();
-        state.liveRemote.set(stroke.id, stroke);
-      }
-    }
-    state.canUndo = state.strokes.length > 0 || !!message.canUndo;
-    state.canRedo = localRedo.length > 0 || !!message.canRedo;
-    if (message.viewport)
-    {
-      state.presenterView = message.viewport;
-      if (viewMode && state.follow)
-      {
-        applyPresenterView();
-      }
-    }
-    markSynced();
+    state.localEditVersion += 1;
+    persistLocal();
     syncHistoryButtons();
-    requestRender();
-    for (const stroke of unsynced)
-    {
-      queueStrokeCommit(stroke);
-    }
   }
 
-  function applyRemote(message)
+  function storageKey()
   {
-    if (!message || !message.type)
-    {
-      return;
-    }
-    if (message.type === 'snapshot')
-    {
-      applySnapshot(message);
-      return;
-    }
-    if (message.type !== 'stroke-ack' && message.type !== 'stroke-nack')
-    {
-      noteRev(message);
-    }
-    if (message.type === 'stroke')
-    {
-      state.liveRemote.delete(message.stroke.id);
-      rememberDrawSeq(message.stroke);
-      const existingIdx = state.strokes.findIndex((stroke) => stroke.id === message.stroke.id);
-      if (existingIdx < 0)
-      {
-        state.strokes.push(message.stroke);
-        sortStrokesBySeq(state.strokes);
-      }
-      else
-      {
-        // Prefer the longer durable path if a retry/resync replaces a stub.
-        const existing = state.strokes[existingIdx];
-        const incomingPoints = message.stroke.points ? message.stroke.points.length : 0;
-        const existingPoints = existing.points ? existing.points.length : 0;
-        if (incomingPoints >= existingPoints)
-        {
-          state.strokes[existingIdx] = message.stroke;
-        }
-      }
-      const pending = pendingAcks.get(message.stroke.id);
-      if (pending)
-      {
-        clearAckTimer(pending);
-        pendingAcks.delete(message.stroke.id);
-      }
-      state.canUndo = message.canUndo !== false || state.strokes.length > 0;
-      state.canRedo = localRedo.length > 0;
-      syncHistoryButtons();
-      requestRender();
-      return;
-    }
-    if (message.type === 'stroke-ack')
-    {
-      const pending = pendingAcks.get(message.id);
-      if (pending)
-      {
-        clearAckTimer(pending);
-        pendingAcks.delete(message.id);
-      }
-      return;
-    }
-    if (message.type === 'stroke-nack')
-    {
-      const pending = pendingAcks.get(message.id);
-      if (!pending)
-      {
-        return;
-      }
-      if (message.reason === 'invalid')
-      {
-        clearAckTimer(pending);
-        pendingAcks.delete(message.id);
-        return;
-      }
-      // Keep retrying on transient limit/network pressure so ink is not lost on reload.
-      if (pending.attempts >= ACK_MAX_ATTEMPTS)
-      {
-        clearAckTimer(pending);
-        pendingAcks.delete(message.id);
-        return;
-      }
-      pending.attempts += 1;
-      send({ type: 'stroke', stroke: pending.wire });
-      scheduleAckRetry(message.id);
-      return;
-    }
-    if (message.type === 'live')
-    {
-      if (state.current && message.stroke.id === state.current.id)
-      {
-        return;
-      }
-      // Never let a stale/partial live overlay replace an already-committed stroke.
-      if (state.strokes.some((stroke) => stroke.id === message.stroke.id))
-      {
-        state.liveRemote.delete(message.stroke.id);
-        return;
-      }
-      const prev = state.liveRemote.get(message.stroke.id);
-      const incomingPoints = message.stroke.points ? message.stroke.points.length : 0;
-      const prevPoints = prev && prev.points ? prev.points.length : 0;
-      // Ignore out-of-order older live chunks after a denser preview arrived.
-      if (prev && incomingPoints < prevPoints)
-      {
-        return;
-      }
-      message.stroke._seenAt = Date.now();
-      if (prev && prev._endedAt)
-      {
-        message.stroke._endedAt = prev._endedAt;
-      }
-      state.liveRemote.set(message.stroke.id, message.stroke);
-      requestRender();
-      return;
-    }
-    if (message.type === 'live-end')
-    {
-      if (state.strokes.some((stroke) => stroke.id === message.id))
-      {
-        state.liveRemote.delete(message.id);
-        requestRender();
-        return;
-      }
-      // Explicit cancel drops the preview. Commit-path live-end must NOT wipe
-      // ink before the durable stroke event — otherwise a lost stroke leaves a
-      // permanent hole (or a truncated tick if only an early live arrived).
-      if (message.cancel)
-      {
-        state.liveRemote.delete(message.id);
-        requestRender();
-        return;
-      }
-      const live = state.liveRemote.get(message.id);
-      if (live)
-      {
-        live._endedAt = Date.now();
-        scheduleLiveReconcile();
-      }
-      else
-      {
-        // live-end without preview and without stroke → likely missed the commit.
-        scheduleLiveReconcile();
-        requestResync();
-      }
-      requestRender();
-      return;
-    }
-    if (message.type === 'erase')
-    {
-      const ids = new Set(message.ids || []);
-      state.strokes = state.strokes.filter((stroke) => !ids.has(stroke.id));
-      state.canUndo = true;
-      state.canRedo = false;
-      syncHistoryButtons();
-      requestRender();
-      return;
-    }
-    if (message.type === 'history')
-    {
-      if (typeof message.rev === 'number' && message.rev >= lastRev)
-      {
-        lastRev = message.rev;
-      }
-      const incoming = Array.isArray(message.strokes) ? message.strokes : [];
-      const serverIds = new Set(incoming.map((stroke) => stroke.id));
-      const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id) && pendingAcks.has(stroke.id));
-      for (const stroke of incoming)
-      {
-        rememberDrawSeq(stroke);
-      }
-      state.strokes = sortStrokesBySeq(incoming.concat(unsynced));
-      state.liveRemote.clear();
-      for (const [id, entry] of [...pendingAcks])
-      {
-        if (serverIds.has(id) || !unsynced.some((stroke) => stroke.id === id))
-        {
-          clearAckTimer(entry);
-          pendingAcks.delete(id);
-        }
-      }
-      state.canUndo = state.strokes.length > 0 || !!message.canUndo;
-      state.canRedo = localRedo.length > 0 || !!message.canRedo;
-      syncHistoryButtons();
-      requestRender();
-      for (const stroke of unsynced)
-      {
-        queueStrokeCommit(stroke);
-      }
-      return;
-    }
-    if (message.type === 'viewport' && message.viewport)
-    {
-      state.presenterView = message.viewport;
-      if (viewMode && state.follow)
-      {
-        applyPresenterView();
-      }
-    }
+    return STORAGE_KEY + ':' + state.room + (viewMode ? ':view' : ':edit');
   }
 
-  function applyPresenterView()
+  function persistLocal()
   {
-    const view = state.presenterView;
-    if (!view)
-    {
-      return;
-    }
-    state.scale = Geo.clampScale(view.scale);
-    state.panX = window.innerWidth / 2 - view.cx * state.scale;
-    state.panY = window.innerHeight / 2 - view.cy * state.scale;
-    requestRender();
-  }
-
-  function currentViewport()
-  {
-    return {
-      cx: (window.innerWidth / 2 - state.panX) / state.scale,
-      cy: (window.innerHeight / 2 - state.panY) / state.scale,
-      scale: state.scale
-    };
-  }
-
-  function scheduleViewportSend()
-  {
-    if (viewMode)
-    {
-      return;
-    }
-    clearTimeout(viewTimer);
-    viewTimer = setTimeout(() =>
-    {
-      send({ type: 'viewport', viewport: currentViewport() });
-    }, 40);
-  }
-
-  function armSnapshotWatch(onTimeout)
-  {
-    awaitingSnapshot = true;
-    clearTimeout(snapshotTimer);
-    setStatus('подключение…', false);
-    snapshotTimer = setTimeout(() =>
-    {
-      if (!awaitingSnapshot)
-      {
-        return;
-      }
-      awaitingSnapshot = false;
-      onTimeout();
-    }, SNAPSHOT_TIMEOUT_MS);
-  }
-
-  function connectWs()
-  {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    let ws;
     try
     {
-      ws = new WebSocket(proto + '//' + location.host + '/ws');
+      const payload = {
+        strokes: state.strokes,
+        undoStack,
+        redoStack,
+        localEditVersion: state.localEditVersion,
+        lastUploadedEditVersion: state.lastUploadedEditVersion,
+        scale: state.scale,
+        panX: state.panX,
+        panY: state.panY,
+        grid: state.grid
+      };
+      localStorage.setItem(storageKey(), JSON.stringify(payload));
     }
     catch (_err)
     {
-      wsFailCount += 1;
-      connectSse();
+    }
+  }
+
+  function restoreLocal()
+  {
+    try
+    {
+      const raw = localStorage.getItem(storageKey());
+      if (!raw)
+      {
+        return;
+      }
+      const data = JSON.parse(raw);
+      if (Array.isArray(data.strokes))
+      {
+        state.strokes = data.strokes;
+      }
+      if (Array.isArray(data.undoStack))
+      {
+        undoStack = data.undoStack;
+      }
+      if (Array.isArray(data.redoStack))
+      {
+        redoStack = data.redoStack;
+      }
+      if (typeof data.localEditVersion === 'number')
+      {
+        state.localEditVersion = data.localEditVersion;
+      }
+      if (typeof data.lastUploadedEditVersion === 'number')
+      {
+        state.lastUploadedEditVersion = data.lastUploadedEditVersion;
+      }
+      if (typeof data.scale === 'number')
+      {
+        state.scale = data.scale;
+      }
+      if (typeof data.panX === 'number')
+      {
+        state.panX = data.panX;
+      }
+      if (typeof data.panY === 'number')
+      {
+        state.panY = data.panY;
+      }
+      state.grid = !!data.grid;
+      ui.gridBtn.classList.toggle('active', state.grid);
+    }
+    catch (_err)
+    {
+    }
+  }
+
+  function worldFromEvent(event)
+  {
+    return Geo.screenToWorld(event.clientX, event.clientY, state.panX, state.panY, state.scale);
+  }
+
+  function resize()
+  {
+    dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    canvas.style.width = window.innerWidth + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+    if (state.panX === 0 && state.panY === 0 && state.scale === 1 && state.strokes.length === 0 && !state.remoteImage)
+    {
+      state.panX = window.innerWidth / 2;
+      state.panY = window.innerHeight / 2;
+    }
+    requestRender();
+  }
+
+  function drawStroke(target, stroke, scaleBoost)
+  {
+    const points = stroke.points || [];
+    if (!points.length)
+    {
       return;
     }
-    socket = ws;
-    syncDebug.transport = 'ws';
-    armSnapshotWatch(() =>
+    target.strokeStyle = stroke.color || COLORS[0];
+    target.lineWidth = (stroke.width || WIDTHS[1]) * (scaleBoost || 1);
+    target.lineCap = 'round';
+    target.lineJoin = 'round';
+    target.beginPath();
+    target.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++)
     {
-      wsFailCount += 1;
-      try
-      {
-        ws.close();
-      }
-      catch (_err)
-      {
-      }
-      if (socket === ws)
-      {
-        socket = null;
-      }
-      if (!eventSource)
-      {
-        connectSse();
-      }
-    });
-    ws.addEventListener('open', () =>
+      target.lineTo(points[i].x, points[i].y);
+    }
+    if (points.length === 1)
     {
-      try
-      {
-        ws.send(JSON.stringify({
-          type: 'hello',
-          room: state.room,
-          client: state.clientId,
-          view: viewMode
-        }));
-      }
-      catch (_err)
-      {
-        wsFailCount += 1;
-        try
-        {
-          ws.close();
-        }
-        catch (_closeErr)
-        {
-        }
-      }
-      scheduleViewportSend();
-    });
-    ws.addEventListener('message', (event) =>
+      target.lineTo(points[0].x + 0.01, points[0].y);
+    }
+    target.stroke();
+  }
+
+  function paint()
+  {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = BOARD;
+    ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+    ctx.save();
+    ctx.translate(state.panX, state.panY);
+    ctx.scale(state.scale, state.scale);
+
+    if (state.remoteImage)
     {
-      try
+      const img = state.remoteImage;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w > 0 && h > 0)
       {
-        applyRemote(JSON.parse(event.data));
+        ctx.drawImage(img, -w / 2, -h / 2, w, h);
       }
-      catch (_err)
-      {
-      }
-    });
-    ws.addEventListener('close', () =>
+    }
+
+    if (state.grid)
     {
-      if (socket === ws)
+      const spacing = 32;
+      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
+      const startX = Math.floor(tl.x / spacing) * spacing;
+      const startY = Math.floor(tl.y / spacing) * spacing;
+      ctx.fillStyle = 'rgba(245, 245, 240, 0.12)';
+      for (let x = startX; x <= br.x; x += spacing)
       {
-        socket = null;
-        if (awaitingSnapshot)
+        for (let y = startY; y <= br.y; y += spacing)
         {
-          wsFailCount += 1;
-        }
-        markDisconnected();
-        if (!eventSource)
-        {
-          scheduleReconnect();
+          ctx.fillRect(x, y, 1.2 / state.scale, 1.2 / state.scale);
         }
       }
-    });
-    ws.addEventListener('error', () =>
+    }
+
+    for (const stroke of state.strokes)
     {
-      wsFailCount += 1;
-      try
-      {
-        ws.close();
-      }
-      catch (_err)
-      {
-      }
+      drawStroke(ctx, stroke);
+    }
+    if (state.current)
+    {
+      drawStroke(ctx, state.current);
+    }
+    ctx.restore();
+    ui.zoomLabel.textContent = Math.round(state.scale * 100) + '%';
+  }
+
+  function requestRender()
+  {
+    if (renderQueued)
+    {
+      return;
+    }
+    renderQueued = true;
+    requestAnimationFrame(() =>
+    {
+      renderQueued = false;
+      paint();
     });
+  }
+
+  function compositeBounds()
+  {
+    const strokeBound = Geo.strokeBounds(state.strokes.concat(state.current ? [state.current] : []));
+    if (!state.remoteImage)
+    {
+      return strokeBound;
+    }
+    const img = state.remoteImage;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    const remote = { minX: -w / 2, minY: -h / 2, maxX: w / 2, maxY: h / 2 };
+    if (!strokeBound)
+    {
+      return remote;
+    }
+    return {
+      minX: Math.min(strokeBound.minX, remote.minX),
+      minY: Math.min(strokeBound.minY, remote.minY),
+      maxX: Math.max(strokeBound.maxX, remote.maxX),
+      maxY: Math.max(strokeBound.maxY, remote.maxY)
+    };
+  }
+
+  function renderSnapshotBlob()
+  {
+    const bounds = compositeBounds();
+    const pad = 48;
+    let minX;
+    let minY;
+    let maxX;
+    let maxY;
+    if (bounds)
+    {
+      minX = bounds.minX - pad;
+      minY = bounds.minY - pad;
+      maxX = bounds.maxX + pad;
+      maxY = bounds.maxY + pad;
+    }
+    else
+    {
+      return { empty: true, blob: null, width: 0, height: 0 };
+    }
+
+    let worldW = Math.max(1, maxX - minX);
+    let worldH = Math.max(1, maxY - minY);
+    let scale = 2;
+    if (worldW * scale > MAX_EXPORT_EDGE || worldH * scale > MAX_EXPORT_EDGE)
+    {
+      scale = Math.min(MAX_EXPORT_EDGE / worldW, MAX_EXPORT_EDGE / worldH);
+    }
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(worldW * scale));
+    out.height = Math.max(1, Math.round(worldH * scale));
+    const outCtx = out.getContext('2d');
+    outCtx.fillStyle = BOARD;
+    outCtx.fillRect(0, 0, out.width, out.height);
+    outCtx.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
+    if (state.remoteImage)
+    {
+      const img = state.remoteImage;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w > 0 && h > 0)
+      {
+        outCtx.drawImage(img, -w / 2, -h / 2, w, h);
+      }
+    }
+    for (const stroke of state.strokes)
+    {
+      drawStroke(outCtx, stroke);
+    }
+    return new Promise((resolve) =>
+    {
+      out.toBlob((blob) =>
+      {
+        resolve({
+          empty: false,
+          blob,
+          width: out.width,
+          height: out.height
+        });
+      }, 'image/png');
+    });
+  }
+
+  async function uploadSnapshotIfNeeded()
+  {
+    if (viewMode || state.pointerDown || state.uploading)
+    {
+      return;
+    }
+    if (state.localEditVersion === state.lastUploadedEditVersion)
+    {
+      return;
+    }
+    const editVersion = state.localEditVersion;
+    const hasLocal = state.strokes.length > 0 || !!state.remoteImage;
+    state.uploading = true;
+    try
+    {
+      let body = new Uint8Array(0);
+      let width = 0;
+      let height = 0;
+      let empty = !hasLocal;
+      if (hasLocal)
+      {
+        const shot = await renderSnapshotBlob();
+        empty = !!shot.empty || !shot.blob;
+        if (!empty)
+        {
+          body = await shot.blob.arrayBuffer();
+          width = shot.width;
+          height = shot.height;
+        }
+      }
+      const res = await fetch('/api/snapshot?room=' + encodeURIComponent(state.room), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': empty ? 'application/octet-stream' : 'image/png',
+          'X-Client-Id': state.clientId,
+          'X-Board-Width': String(width),
+          'X-Board-Height': String(height),
+          'X-Empty': empty ? '1' : '0'
+        },
+        body: empty ? new Uint8Array(0) : body
+      });
+      if (!res.ok)
+      {
+        throw new Error('upload_' + res.status);
+      }
+      const data = await res.json();
+      if (state.localEditVersion === editVersion)
+      {
+        state.lastUploadedEditVersion = editVersion;
+      }
+      if (data && typeof data.version === 'number')
+      {
+        state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, data.version);
+      }
+      persistLocal();
+      setStatus('на связи', true);
+    }
+    catch (_err)
+    {
+      setStatus('нет связи', false);
+    }
+    finally
+    {
+      state.uploading = false;
+    }
+  }
+
+  function startSyncLoop()
+  {
+    clearInterval(syncTimer);
+    syncTimer = setInterval(() =>
+    {
+      uploadSnapshotIfNeeded();
+    }, SYNC_IDLE_MS);
+  }
+
+  async function applyRemoteMeta(meta, force)
+  {
+    if (!meta || typeof meta.version !== 'number')
+    {
+      return;
+    }
+    if (meta.senderId && meta.senderId === state.clientId && !force)
+    {
+      state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, meta.version);
+      return;
+    }
+    if (!force && meta.version <= state.lastSeenRemoteVersion)
+    {
+      return;
+    }
+    state.lastSeenRemoteVersion = meta.version;
+    state.remoteMeta = meta;
+    state.connected = true;
+    setStatus('на связи', true);
+    if (meta.empty)
+    {
+      state.remoteImage = null;
+      requestRender();
+      return;
+    }
+    try
+    {
+      const res = await fetch(
+        '/api/snapshot/image?room=' + encodeURIComponent(state.room) + '&v=' + encodeURIComponent(meta.version),
+        { cache: 'no-store' }
+      );
+      if (res.status === 204)
+      {
+        state.remoteImage = null;
+        requestRender();
+        return;
+      }
+      if (!res.ok)
+      {
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      await new Promise((resolve, reject) =>
+      {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = url;
+      });
+      if (state.remoteImage && state.remoteImage._objectUrl)
+      {
+        URL.revokeObjectURL(state.remoteImage._objectUrl);
+      }
+      img._objectUrl = url;
+      state.remoteImage = img;
+      requestRender();
+    }
+    catch (_err)
+    {
+    }
+  }
+
+  async function pollMeta()
+  {
+    try
+    {
+      const res = await fetch('/api/snapshot/meta?room=' + encodeURIComponent(state.room), { cache: 'no-store' });
+      if (!res.ok)
+      {
+        setStatus('нет связи', false);
+        return;
+      }
+      const meta = await res.json();
+      state.connected = true;
+      setStatus('на связи', true);
+      await applyRemoteMeta(meta, false);
+    }
+    catch (_err)
+    {
+      setStatus('нет связи', false);
+    }
   }
 
   function connectSse()
   {
     if (eventSource)
     {
-      return;
+      try
+      {
+        eventSource.close();
+      }
+      catch (_err)
+      {
+      }
     }
     const url = '/api/stream?room=' + encodeURIComponent(state.room)
-      + '&client=' + encodeURIComponent(state.clientId)
-      + (viewMode ? '&view=1' : '');
+      + '&client=' + encodeURIComponent(state.clientId);
     const source = new EventSource(url);
     eventSource = source;
-    syncDebug.transport = 'sse';
-    armSnapshotWatch(() =>
+    source.onmessage = (event) =>
+    {
+      try
+      {
+        const message = JSON.parse(event.data);
+        if (message.type === 'snapshot-updated' || message.type === 'snapshot-meta')
+        {
+          applyRemoteMeta(message, false);
+        }
+        else if (message.type === 'hello')
+        {
+          state.connected = true;
+          setStatus('на связи', true);
+        }
+      }
+      catch (_err)
+      {
+      }
+    };
+    source.onerror = () =>
     {
       try
       {
@@ -992,163 +605,15 @@
       if (eventSource === source)
       {
         eventSource = null;
-        markDisconnected();
-        scheduleReconnect();
-      }
-    });
-    source.onmessage = (event) =>
-    {
-      try
-      {
-        applyRemote(JSON.parse(event.data));
-      }
-      catch (_err)
-      {
       }
     };
-    source.onerror = () =>
-    {
-      source.close();
-      if (eventSource === source)
-      {
-        eventSource = null;
-        markDisconnected();
-        scheduleReconnect();
-      }
-    };
-  }
-
-  function scheduleReconnect()
-  {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connect, 700);
-  }
-
-  function connect()
-  {
-    if (socket || eventSource)
-    {
-      return;
-    }
-    // After repeated WS failures (common behind some reverse proxies), prefer SSE.
-    if (!window.WebSocket || wsFailCount >= 1)
-    {
-      connectSse();
-      return;
-    }
-    connectWs();
-  }
-
-  function performUndo()
-  {
-    if (viewMode)
-    {
-      return;
-    }
-    if (state.current)
-    {
-      cancelDraw();
-    }
-    // Strict LIFO by client draw seq — never by array tail (snapshot merges and
-    // out-of-order commits can scramble array order).
-    const idx = indexOfLatestStroke(state.strokes);
-    if (idx < 0)
-    {
-      state.canUndo = false;
-      syncHistoryButtons();
-      send({ type: 'undo' });
-      return;
-    }
-    const [last] = state.strokes.splice(idx, 1);
-    localRedo.push(last);
-    const pending = pendingAcks.get(last.id);
-    if (pending)
-    {
-      clearAckTimer(pending);
-      pendingAcks.delete(last.id);
-      // Stroke may or may not have landed; erase by exact id is idempotent.
-      send({ type: 'erase', ids: [last.id] });
-    }
-    else
-    {
-      // Server undo also removes highest-seq stroke, matching local LIFO.
-      send({ type: 'undo' });
-    }
-    state.canUndo = state.strokes.length > 0;
-    state.canRedo = true;
-    syncHistoryButtons();
-    requestRender();
-  }
-
-  function performRedo()
-  {
-    if (viewMode)
-    {
-      return;
-    }
-    const stroke = localRedo.pop();
-    if (stroke)
-    {
-      rememberDrawSeq(stroke);
-      state.strokes.push(stroke);
-      sortStrokesBySeq(state.strokes);
-      state.canUndo = true;
-      state.canRedo = localRedo.length > 0;
-      syncHistoryButtons();
-      queueStrokeCommit(stroke);
-      requestRender();
-      return;
-    }
-    send({ type: 'redo' });
-  }
-
-  function performClear()
-  {
-    if (viewMode)
-    {
-      return;
-    }
-    for (const entry of pendingAcks.values())
-    {
-      clearAckTimer(entry);
-    }
-    pendingAcks.clear();
-    localRedo = [];
-    state.strokes = [];
-    state.liveRemote.clear();
-    state.canUndo = false;
-    state.canRedo = false;
-    syncHistoryButtons();
-    requestRender();
-    send({ type: 'clear' });
-  }
-
-  function syncHistoryButtons()
-  {
-    ui.undoBtn.disabled = !state.canUndo;
-    ui.redoBtn.disabled = !state.canRedo;
-  }
-
-  function setTool(tool)
-  {
-    state.tool = tool;
-    ui.eraseBtn.classList.toggle('active', tool === 'erase');
-    ui.handBtn.classList.toggle('active', tool === 'hand');
-    document.body.classList.toggle('hand-mode', tool === 'hand');
-    if (tool === 'draw')
-    {
-      ui.eraseBtn.classList.remove('active');
-      ui.handBtn.classList.remove('active');
-    }
   }
 
   function beginDraw(event)
   {
     const point = worldFromEvent(event);
-    drawSeq += 1;
     state.current = {
       id: makeId(),
-      seq: drawSeq,
       color: state.color,
       width: state.width,
       type: 'chalk',
@@ -1187,38 +652,11 @@
       drawSession.moved,
       Math.hypot(event.clientX - drawSession.startX, event.clientY - drawSession.startY)
     );
-    scheduleLive();
     requestRender();
-  }
-
-  function scheduleLive()
-  {
-    if (!state.current)
-    {
-      return;
-    }
-    if (liveTimer)
-    {
-      return;
-    }
-    const pointCount = state.current.points.length;
-    // Keep live previews lighter than commits; still send the full current path
-    // so the mirror never sticks on a 1–2 point prefix if a commit is delayed.
-    const delay = pointCount > 400 ? 90 : (pointCount > 120 ? 60 : 45);
-    liveTimer = setTimeout(() =>
-    {
-      liveTimer = 0;
-      if (state.current)
-      {
-        send({ type: 'live', stroke: wireStroke(state.current) });
-      }
-    }, delay);
   }
 
   function finishDraw()
   {
-    clearTimeout(liveTimer);
-    liveTimer = 0;
     if (!state.current)
     {
       drawSession = null;
@@ -1227,23 +665,19 @@
     const stroke = state.current;
     state.current = null;
     drawSession = null;
+    undoStack.push({ type: 'add', stroke });
+    if (undoStack.length > 80)
+    {
+      undoStack.shift();
+    }
+    redoStack = [];
     state.strokes.push(stroke);
-    localRedo = [];
-    state.canUndo = true;
-    state.canRedo = false;
-    syncHistoryButtons();
-    queueStrokeCommit(stroke);
+    markLocalEdit();
     requestRender();
   }
 
   function cancelDraw()
   {
-    clearTimeout(liveTimer);
-    liveTimer = 0;
-    if (state.current)
-    {
-      send({ type: 'cancel-live', id: state.current.id });
-    }
     state.current = null;
     drawSession = null;
     requestRender();
@@ -1261,7 +695,7 @@
         hit.push(stroke.id);
       }
     }
-    if (hit.length === 0)
+    if (!hit.length)
     {
       return;
     }
@@ -1281,27 +715,191 @@
     {
       return;
     }
-    const ids = eraseSession.removed.map((stroke) => stroke.id);
+    const removed = eraseSession.removed.slice();
     eraseSession = null;
-    if (ids.length === 0)
+    if (!removed.length)
     {
       return;
     }
-    state.canUndo = true;
-    state.canRedo = false;
-    syncHistoryButtons();
-    send({ type: 'erase', ids });
+    undoStack.push({ type: 'erase', strokes: removed });
+    redoStack = [];
+    markLocalEdit();
+  }
+
+  function performUndo()
+  {
+    if (viewMode || state.current)
+    {
+      if (state.current)
+      {
+        cancelDraw();
+      }
+      if (viewMode)
+      {
+        return;
+      }
+    }
+    const op = undoStack.pop();
+    if (!op)
+    {
+      syncHistoryButtons();
+      return;
+    }
+    if (op.type === 'add')
+    {
+      state.strokes = state.strokes.filter((stroke) => stroke.id !== op.stroke.id);
+    }
+    else if (op.type === 'erase')
+    {
+      state.strokes = state.strokes.concat(op.strokes || []);
+    }
+    else if (op.type === 'clear')
+    {
+      state.strokes = (op.strokes || []).slice();
+      if (op.remoteImage)
+      {
+        state.remoteImage = op.remoteImage;
+      }
+    }
+    redoStack.push(op);
+    markLocalEdit();
+    requestRender();
+  }
+
+  function performRedo()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    const op = redoStack.pop();
+    if (!op)
+    {
+      syncHistoryButtons();
+      return;
+    }
+    if (op.type === 'add')
+    {
+      state.strokes.push(op.stroke);
+    }
+    else if (op.type === 'erase')
+    {
+      const ids = new Set((op.strokes || []).map((stroke) => stroke.id));
+      state.strokes = state.strokes.filter((stroke) => !ids.has(stroke.id));
+    }
+    else if (op.type === 'clear')
+    {
+      state.strokes = [];
+      state.remoteImage = null;
+    }
+    undoStack.push(op);
+    markLocalEdit();
+    requestRender();
+  }
+
+  function performClear()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    const previous = state.strokes.slice();
+    const previousRemote = state.remoteImage;
+    undoStack.push({ type: 'clear', strokes: previous, remoteImage: previousRemote });
+    redoStack = [];
+    state.strokes = [];
+    state.remoteImage = null;
+    markLocalEdit();
+    requestRender();
+  }
+
+  function setTool(tool)
+  {
+    state.tool = tool;
+    ui.eraseBtn.classList.toggle('active', tool === 'erase');
+    ui.handBtn.classList.toggle('active', tool === 'hand');
+    document.body.classList.toggle('hand-mode', tool === 'hand');
+  }
+
+  function resetView()
+  {
+    state.scale = 1;
+    state.panX = window.innerWidth / 2;
+    state.panY = window.innerHeight / 2;
+    persistLocal();
+    requestRender();
+  }
+
+  function fitAll()
+  {
+    const bounds = compositeBounds();
+    if (!bounds)
+    {
+      resetView();
+      return;
+    }
+    const fitted = Geo.fitBounds(bounds, window.innerWidth, window.innerHeight, 56);
+    state.scale = fitted.scale;
+    state.panX = fitted.panX;
+    state.panY = fitted.panY;
+    persistLocal();
+    requestRender();
+  }
+
+  async function exportPng(download)
+  {
+    const shot = await renderSnapshotBlob();
+    if (shot.empty || !shot.blob)
+    {
+      showToast('Доска пуста');
+      return;
+    }
+    if (download)
+    {
+      const url = URL.createObjectURL(shot.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mel-' + state.room + '.png';
+      a.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
+    try
+    {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': shot.blob })]);
+      showToast('PNG в буфере');
+    }
+    catch (_err)
+    {
+      showToast('Не удалось скопировать');
+    }
+  }
+
+  function mirrorLink()
+  {
+    const url = location.origin + '/?room=' + encodeURIComponent(state.room) + '&view=1';
+    if (navigator.clipboard && navigator.clipboard.writeText)
+    {
+      navigator.clipboard.writeText(url).then(() => showToast('Ссылка зеркала скопирована')).catch(() => showToast(url));
+    }
+    else
+    {
+      showToast(url);
+    }
+  }
+
+  function wantsPan(event)
+  {
+    return viewMode
+      || state.tool === 'hand'
+      || spaceDown
+      || event.button === 1
+      || event.buttons === 4;
   }
 
   function startPan(event)
   {
-    panSession = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      panX: state.panX,
-      panY: state.panY
-    };
+    panSession = { x: event.clientX, y: event.clientY, panX: state.panX, panY: state.panY };
     document.body.classList.add('panning');
   }
 
@@ -1313,12 +911,6 @@
     }
     state.panX = panSession.panX + (event.clientX - panSession.x);
     state.panY = panSession.panY + (event.clientY - panSession.y);
-    if (viewMode)
-    {
-      state.follow = false;
-      ui.followToggle.checked = false;
-    }
-    scheduleViewportSend();
     requestRender();
   }
 
@@ -1326,40 +918,36 @@
   {
     panSession = null;
     document.body.classList.remove('panning');
-  }
-
-  function activePoints()
-  {
-    return Array.from(pointers.values());
+    persistLocal();
   }
 
   function startPinch()
   {
-    const pts = activePoints();
+    const pts = [...pointers.values()];
     if (pts.length < 2)
     {
       return;
     }
-    const a = pts[0];
-    const b = pts[1];
     pinchSession = {
-      mid: Geo.midpoint(a, b),
-      dist: Geo.distance(a, b)
+      mid: Geo.midpoint(pts[0], pts[1]),
+      dist: Geo.distance(pts[0], pts[1])
     };
     gesture = 'pinch';
   }
 
   function movePinch()
   {
-    const pts = activePoints();
-    if (pts.length < 2 || !pinchSession)
+    if (!pinchSession)
     {
       return;
     }
-    const a = pts[0];
-    const b = pts[1];
-    const nextMid = Geo.midpoint(a, b);
-    const nextDist = Geo.distance(a, b);
+    const pts = [...pointers.values()];
+    if (pts.length < 2)
+    {
+      return;
+    }
+    const nextMid = Geo.midpoint(pts[0], pts[1]);
+    const nextDist = Geo.distance(pts[0], pts[1]);
     const next = Geo.applyPinch(
       state.panX,
       state.panY,
@@ -1373,61 +961,7 @@
     state.panX = next.panX;
     state.panY = next.panY;
     pinchSession = { mid: nextMid, dist: nextDist };
-    if (viewMode)
-    {
-      state.follow = false;
-      ui.followToggle.checked = false;
-    }
-    scheduleViewportSend();
     requestRender();
-  }
-
-  function wantsPan(event)
-  {
-    return viewMode
-      || state.tool === 'hand'
-      || spaceDown
-      || event.button === 1
-      || event.buttons === 4;
-  }
-
-  function isDrawPointer(pointerId)
-  {
-    return !!(drawSession && drawSession.pointerId === pointerId);
-  }
-
-  function endDrawForPointer(pointerId, fromCancel)
-  {
-    if (!isDrawPointer(pointerId) || gesture !== 'draw')
-    {
-      return;
-    }
-    if (fromCancel)
-    {
-      syncDebug.pointerCancels += 1;
-      const cancel = Geo.shouldCancelNascentStroke(
-        drawSession.startedAt,
-        performance.now(),
-        drawSession.moved,
-        state.current ? state.current.points.length : 0
-      );
-      // Palm rejection / OS cancel on a nascent mark should not leave a dot.
-      // A longer intentional stroke is committed so ink is not lost.
-      if (cancel)
-      {
-        syncDebug.droppedCancel += 1;
-        cancelDraw();
-      }
-      else
-      {
-        finishDraw();
-      }
-    }
-    else
-    {
-      finishDraw();
-    }
-    gesture = null;
   }
 
   function onPointerDown(event)
@@ -1444,11 +978,10 @@
     {
     }
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
+    state.pointerDown = true;
 
     if (pointers.size >= 2)
     {
-      // If we are already drawing with one finger/stylus, a second contact is
-      // often a resting palm on Android — do not commit a 1–2 point fragment.
       if (drawSession && state.current)
       {
         const cancel = Geo.shouldCancelNascentStroke(
@@ -1460,12 +993,10 @@
         if (cancel || state.current.points.length <= 3)
         {
           cancelDraw();
-          gesture = null;
         }
         else
         {
           finishDraw();
-          gesture = null;
         }
       }
       if (eraseSession)
@@ -1479,38 +1010,23 @@
       return;
     }
 
-    if (ignoreDrawUntilUp)
+    if (ignoreDrawUntilUp || viewMode || wantsPan(event))
     {
-      return;
-    }
-
-    if (wantsPan(event))
-    {
-      startPan(event);
       gesture = 'pan';
-      event.preventDefault();
-      return;
-    }
-
-    if (viewMode)
-    {
       startPan(event);
-      gesture = 'pan';
       return;
     }
 
     if (state.tool === 'erase')
     {
+      gesture = 'erase';
       eraseSession = { removed: [] };
       eraseAt(event);
-      gesture = 'erase';
-      event.preventDefault();
       return;
     }
 
-    beginDraw(event);
     gesture = 'draw';
-    event.preventDefault();
+    beginDraw(event);
   }
 
   function onPointerMove(event)
@@ -1520,383 +1036,136 @@
       return;
     }
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
-
-    if (pointers.size >= 2 || gesture === 'pinch')
+    if (gesture === 'pinch')
     {
       movePinch();
-      event.preventDefault();
       return;
     }
-
     if (gesture === 'pan')
     {
-      if (panSession && panSession.pointerId != null && panSession.pointerId !== event.pointerId)
-      {
-        return;
-      }
       movePan(event);
-      event.preventDefault();
       return;
     }
     if (gesture === 'erase')
     {
       eraseAt(event);
-      event.preventDefault();
       return;
     }
     if (gesture === 'draw')
     {
-      if (!isDrawPointer(event.pointerId))
-      {
-        return;
-      }
       addDrawPoint(event);
-      event.preventDefault();
     }
   }
 
   function onPointerUp(event)
   {
-    if (!pointers.has(event.pointerId))
-    {
-      return;
-    }
     pointers.delete(event.pointerId);
-
-    if (gesture === 'pinch')
+    if (pointers.size < 2 && gesture === 'pinch')
     {
-      if (pointers.size >= 2)
-      {
-        startPinch();
-      }
-      else
-      {
-        pinchSession = null;
-        gesture = null;
-        if (pointers.size === 0)
-        {
-          ignoreDrawUntilUp = false;
-        }
-      }
-      return;
-    }
-
-    if (gesture === 'draw')
-    {
-      endDrawForPointer(event.pointerId, false);
-    }
-    else if (gesture === 'erase')
-    {
-      finishErase();
       gesture = null;
+      pinchSession = null;
+      persistLocal();
     }
-    else if (gesture === 'pan')
+    if (gesture === 'pan' && (!panSession || pointers.size === 0))
     {
       endPan();
       gesture = null;
     }
-    else
+    if (gesture === 'erase' && pointers.size === 0)
     {
+      finishErase();
+      gesture = null;
+    }
+    if (gesture === 'draw' && drawSession && drawSession.pointerId === event.pointerId)
+    {
+      finishDraw();
       gesture = null;
     }
     if (pointers.size === 0)
     {
+      state.pointerDown = false;
       ignoreDrawUntilUp = false;
     }
   }
 
   function onPointerCancel(event)
   {
-    if (!pointers.has(event.pointerId))
+    if (drawSession && drawSession.pointerId === event.pointerId)
     {
-      return;
-    }
-    pointers.delete(event.pointerId);
-
-    if (gesture === 'pinch')
-    {
-      pinchSession = null;
-      gesture = null;
-      if (pointers.size === 0)
+      const cancel = Geo.shouldCancelNascentStroke(
+        drawSession.startedAt,
+        performance.now(),
+        drawSession.moved,
+        state.current ? state.current.points.length : 0
+      );
+      if (cancel)
       {
-        ignoreDrawUntilUp = false;
+        cancelDraw();
       }
-      return;
+      else
+      {
+        finishDraw();
+      }
     }
-
-    if (gesture === 'draw')
-    {
-      endDrawForPointer(event.pointerId, true);
-    }
-    else if (gesture === 'erase')
-    {
-      finishErase();
-      gesture = null;
-    }
-    else if (gesture === 'pan')
-    {
-      endPan();
-      gesture = null;
-    }
-    else
-    {
-      gesture = null;
-    }
-    if (pointers.size === 0)
-    {
-      ignoreDrawUntilUp = false;
-    }
+    onPointerUp(event);
   }
 
-  function resetView()
+  function onWheel(event)
   {
-    state.scale = 1;
-    state.panX = window.innerWidth / 2;
-    state.panY = window.innerHeight / 2;
-    if (viewMode)
-    {
-      state.follow = false;
-      ui.followToggle.checked = false;
-    }
-    scheduleViewportSend();
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.08 : 1 / 1.08;
+    const next = Geo.zoomAt(state.panX, state.panY, state.scale, event.clientX, event.clientY, state.scale * factor);
+    state.scale = next.scale;
+    state.panX = next.panX;
+    state.panY = next.panY;
+    persistLocal();
     requestRender();
   }
 
-  function fitAll()
+  function setupUi()
   {
-    const bounds = Geo.strokeBounds(state.strokes);
-    if (!bounds)
+    document.querySelectorAll('.swatch').forEach((btn) =>
     {
-      resetView();
-      return;
-    }
-    const fitted = Geo.fitBounds(bounds, window.innerWidth, window.innerHeight, 56);
-    state.scale = fitted.scale;
-    state.panX = fitted.panX;
-    state.panY = fitted.panY;
-    if (viewMode)
-    {
-      state.follow = false;
-      ui.followToggle.checked = false;
-    }
-    scheduleViewportSend();
-    requestRender();
-  }
-
-  function exportCanvas()
-  {
-    const bounds = Geo.strokeBounds(state.strokes);
-    const pad = 48;
-    let minX;
-    let minY;
-    let maxX;
-    let maxY;
-    if (bounds)
-    {
-      minX = bounds.minX - pad;
-      minY = bounds.minY - pad;
-      maxX = bounds.maxX + pad;
-      maxY = bounds.maxY + pad;
-    }
-    else
-    {
-      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
-      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
-      minX = tl.x;
-      minY = tl.y;
-      maxX = br.x;
-      maxY = br.y;
-    }
-
-    let worldW = Math.max(1, maxX - minX);
-    let worldH = Math.max(1, maxY - minY);
-    let scale = 2;
-    const maxSide = 4096;
-    if (worldW * scale > maxSide || worldH * scale > maxSide)
-    {
-      scale = Math.min(maxSide / worldW, maxSide / worldH);
-    }
-
-    const out = document.createElement('canvas');
-    out.width = Math.max(1, Math.round(worldW * scale));
-    out.height = Math.max(1, Math.round(worldH * scale));
-    const outCtx = out.getContext('2d');
-    outCtx.fillStyle = BOARD;
-    outCtx.fillRect(0, 0, out.width, out.height);
-    outCtx.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
-    if (state.grid)
-    {
-      const spacing = 32;
-      const startX = Math.floor(minX / spacing) * spacing;
-      const startY = Math.floor(minY / spacing) * spacing;
-      outCtx.fillStyle = 'rgba(245, 245, 240, 0.16)';
-      for (let x = startX; x <= maxX; x += spacing)
+      btn.addEventListener('click', () =>
       {
-        for (let y = startY; y <= maxY; y += spacing)
-        {
-          outCtx.beginPath();
-          outCtx.arc(x, y, 1.1, 0, Math.PI * 2);
-          outCtx.fill();
-        }
-      }
-    }
-    for (const stroke of state.strokes)
-    {
-      drawStroke(outCtx, stroke);
-    }
-    return out;
-  }
-
-  function canvasBlob(source)
-  {
-    return new Promise((resolve, reject) =>
-    {
-      source.toBlob((blob) =>
-      {
-        if (blob)
-        {
-          resolve(blob);
-        }
-        else
-        {
-          reject(new Error('png_failed'));
-        }
-      }, 'image/png');
-    });
-  }
-
-  function downloadBlob(blob, name)
-  {
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }
-
-  async function copyPng()
-  {
-    const blob = await canvasBlob(exportCanvas());
-    try
-    {
-      if (!navigator.clipboard || !window.ClipboardItem)
-      {
-        throw new Error('clipboard_unavailable');
-      }
-      await navigator.clipboard.write([
-        new ClipboardItem({ 'image/png': blob })
-      ]);
-      showToast('Скопировано в буфер');
-    }
-    catch (_err)
-    {
-      downloadBlob(blob, 'mel-' + state.room + '.png');
-      showToast('Буфер недоступен, PNG скачан');
-    }
-  }
-
-  async function downloadPng()
-  {
-    const blob = await canvasBlob(exportCanvas());
-    downloadBlob(blob, 'mel-' + state.room + '.png');
-    showToast('PNG сохранён');
-  }
-
-  async function copyMirror()
-  {
-    const query = new URLSearchParams();
-    if (state.room !== DEFAULT_ROOM)
-    {
-      query.set('room', state.room);
-    }
-    query.set('view', '1');
-    const url = location.origin + location.pathname + '?' + query.toString();
-    try
-    {
-      await navigator.clipboard.writeText(url);
-      showToast('Ссылка зеркала скопирована');
-    }
-    catch (_err)
-    {
-      showToast(url);
-    }
-  }
-
-  function bindUi()
-  {
-    document.querySelectorAll('.swatch').forEach((button) =>
-    {
-      button.addEventListener('click', () =>
-      {
-        state.color = button.dataset.color;
-        document.querySelectorAll('.swatch').forEach((item) => item.classList.toggle('active', item === button));
+        state.color = btn.getAttribute('data-color');
+        document.querySelectorAll('.swatch').forEach((el) => el.classList.toggle('active', el === btn));
         setTool('draw');
       });
     });
-
-    document.querySelectorAll('.width-btn').forEach((button) =>
+    document.querySelectorAll('.width-btn').forEach((btn) =>
     {
-      button.addEventListener('click', () =>
+      btn.addEventListener('click', () =>
       {
-        state.width = Number(button.dataset.width);
-        document.querySelectorAll('.width-btn').forEach((item) => item.classList.toggle('active', item === button));
+        state.width = Number(btn.getAttribute('data-width'));
+        document.querySelectorAll('.width-btn').forEach((el) => el.classList.toggle('active', el === btn));
         setTool('draw');
       });
     });
-
     ui.eraseBtn.addEventListener('click', () => setTool(state.tool === 'erase' ? 'draw' : 'erase'));
     ui.handBtn.addEventListener('click', () => setTool(state.tool === 'hand' ? 'draw' : 'hand'));
     ui.gridBtn.addEventListener('click', () =>
     {
       state.grid = !state.grid;
       ui.gridBtn.classList.toggle('active', state.grid);
+      persistLocal();
       requestRender();
     });
-
-    ui.undoBtn.addEventListener('click', (event) =>
-    {
-      event.preventDefault();
-      performUndo();
-    });
-    ui.redoBtn.addEventListener('click', (event) =>
-    {
-      event.preventDefault();
-      performRedo();
-    });
-    document.getElementById('clearBtn').addEventListener('click', () =>
-    {
-      ui.confirmClear.classList.remove('hidden');
-    });
-    document.getElementById('confirmClearNo').addEventListener('click', () =>
-    {
-      ui.confirmClear.classList.add('hidden');
-    });
+    ui.undoBtn.addEventListener('click', performUndo);
+    ui.redoBtn.addEventListener('click', performRedo);
+    document.getElementById('clearBtn').addEventListener('click', () => ui.confirmClear.classList.remove('hidden'));
+    document.getElementById('confirmClearNo').addEventListener('click', () => ui.confirmClear.classList.add('hidden'));
     document.getElementById('confirmClearYes').addEventListener('click', () =>
     {
       ui.confirmClear.classList.add('hidden');
       performClear();
     });
-
-    document.getElementById('copyBtn').addEventListener('click', () =>
-    {
-      copyPng().catch(() => showToast('Не удалось скопировать'));
-    });
-    document.getElementById('pngBtn').addEventListener('click', () =>
-    {
-      downloadPng().catch(() => showToast('Не удалось сохранить PNG'));
-    });
-    document.getElementById('mirrorBtn').addEventListener('click', () =>
-    {
-      copyMirror();
-    });
-
+    document.getElementById('copyBtn').addEventListener('click', () => exportPng(false));
+    document.getElementById('pngBtn').addEventListener('click', () => exportPng(true));
+    document.getElementById('mirrorBtn').addEventListener('click', mirrorLink);
     document.getElementById('resetViewBtn').addEventListener('click', resetView);
     document.getElementById('fitAllBtn').addEventListener('click', fitAll);
     document.getElementById('viewerFitBtn').addEventListener('click', fitAll);
-
     ui.hideToolbarBtn.addEventListener('click', () =>
     {
       ui.toolbar.classList.add('hidden');
@@ -1907,15 +1176,17 @@
       ui.toolbar.classList.remove('hidden');
       ui.showToolbarBtn.classList.add('hidden');
     });
+  }
 
-    ui.followToggle.addEventListener('change', () =>
+  function setupMode()
+  {
+    if (viewMode)
     {
-      state.follow = ui.followToggle.checked;
-      if (state.follow)
-      {
-        applyPresenterView();
-      }
-    });
+      document.body.classList.add('viewer');
+      ui.toolbar.classList.add('hidden');
+      ui.viewerBar.classList.remove('hidden');
+      document.title = 'Мел — зеркало';
+    }
   }
 
   function bindCanvas()
@@ -1925,33 +1196,12 @@
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerCancel);
     canvas.addEventListener('lostpointercapture', onPointerCancel);
-    canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-    canvas.addEventListener('wheel', (event) =>
-    {
-      event.preventDefault();
-      const factor = event.deltaY < 0 ? 1.08 : 1 / 1.08;
-      const next = Geo.zoomAt(state.panX, state.panY, state.scale, event.clientX, event.clientY, state.scale * factor);
-      state.scale = next.scale;
-      state.panX = next.panX;
-      state.panY = next.panY;
-      if (viewMode)
-      {
-        state.follow = false;
-        ui.followToggle.checked = false;
-      }
-      scheduleViewportSend();
-      requestRender();
-    }, { passive: false });
-  }
-
-  function bindKeys()
-  {
+    canvas.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('keydown', (event) =>
     {
       if (event.code === 'Space')
       {
         spaceDown = true;
-        event.preventDefault();
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z')
       {
@@ -1978,17 +1228,7 @@
         spaceDown = false;
       }
     });
-  }
-
-  function setupMode()
-  {
-    if (viewMode)
-    {
-      document.body.classList.add('viewer');
-      ui.toolbar.classList.add('hidden');
-      ui.viewerBar.classList.remove('hidden');
-      document.title = 'Мел — зеркало';
-    }
+    window.addEventListener('resize', resize);
   }
 
   window.MelBoard = {
@@ -2004,31 +1244,40 @@
         grid: state.grid,
         current: state.current,
         viewMode,
-        follow: state.follow,
         connected: state.connected,
-        pendingAcks: pendingAcks.size,
-        strokePointCounts: state.strokes.map((stroke) => stroke.points.length)
+        localEditVersion: state.localEditVersion,
+        lastUploadedEditVersion: state.lastUploadedEditVersion,
+        lastSeenRemoteVersion: state.lastSeenRemoteVersion,
+        pointerDown: state.pointerDown,
+        uploading: state.uploading,
+        hasRemoteImage: !!state.remoteImage,
+        undoCount: undoStack.length,
+        redoCount: redoStack.length,
+        clientId: state.clientId
       };
     },
-    getSyncDebug()
+    async forceUpload()
     {
-      return {
-        ...syncDebug,
-        pendingAcks: pendingAcks.size,
-        outboundQueue: outboundQueue.length,
-        strokePointCounts: state.strokes.map((stroke) => stroke.points.length)
-      };
+      await uploadSnapshotIfNeeded();
+      return window.MelBoard.getState();
     },
-    exportCanvas,
-    fitAll,
-    resetView
+    async pollNow()
+    {
+      await pollMeta();
+      return window.MelBoard.getState();
+    }
   };
 
-  window.addEventListener('resize', resize);
+  restoreLocal();
   setupMode();
-  bindUi();
+  setupUi();
   bindCanvas();
-  bindKeys();
   resize();
-  connect();
+  syncHistoryButtons();
+  connectSse();
+  pollMeta();
+  clearInterval(pollTimer);
+  pollTimer = setInterval(pollMeta, META_POLL_MS);
+  startSyncLoop();
+  setStatus('подключение…', false);
 })();

@@ -1,18 +1,14 @@
 const path = require('path');
 const http = require('http');
 const express = require('express');
-const { WebSocketServer } = require('ws');
-const { createRoomHub, isRoomId } = require('./lib/rooms');
+const { createSnapshotHub, isRoomId, DEFAULT_ROOM, MAX_IMAGE_BYTES } = require('./lib/snapshots');
 
 const PORT = Number(process.env.PORT) || 3847;
-const MAX_MESSAGE_BYTES = 256 * 1024;
+const hub = createSnapshotHub();
 
 const app = express();
-const hub = createRoomHub();
-const sseClients = new Map();
-
 app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb' }));
+
 app.use(express.static(path.join(__dirname, 'public'), {
   extensions: ['html'],
   setHeaders(res)
@@ -22,10 +18,18 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 app.use('/lib', express.static(path.join(__dirname, 'lib')));
 
-app.get('/health', (_req, res) =>
+function sendJson(res, status, body)
 {
-  res.json({ ok: true });
-});
+  res.status(status).set('Cache-Control', 'no-store').json(body);
+}
+
+function health(_req, res)
+{
+  sendJson(res, 200, { ok: true });
+}
+
+app.get('/health', health);
+app.get('/api/health', health);
 
 function sendSse(client, payload)
 {
@@ -33,110 +37,152 @@ function sendSse(client, payload)
   {
     return;
   }
-  client.res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  try
+  {
+    client.res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+  catch (_err)
+  {
+  }
 }
 
-function broadcast(room, events)
+function broadcastSnapshotEvent(roomId, event)
 {
-  for (const event of events)
+  for (const client of hub.listListeners(roomId))
   {
-    const skip = event.except;
-    const only = event.only;
-    const payload = { ...event };
-    delete payload.except;
-    delete payload.only;
-    for (const client of room.clients)
+    sendSse(client, event);
+  }
+}
+
+function parseRoom(req)
+{
+  return hub.normalizeRoomId(req.query.room || DEFAULT_ROOM);
+}
+
+function detectMime(req, buffer)
+{
+  const header = String(req.headers['content-type'] || '').toLowerCase();
+  if (header.includes('image/webp'))
+  {
+    return 'image/webp';
+  }
+  if (header.includes('image/png'))
+  {
+    return 'image/png';
+  }
+  if (Buffer.isBuffer(buffer) && buffer.length >= 12)
+  {
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47)
     {
-      if (skip && client.id === skip)
-      {
-        continue;
-      }
-      if (only && client.id !== only)
-      {
-        continue;
-      }
-      if (client.kind === 'ws' && client.socket.readyState === 1)
-      {
-        try
-        {
-          client.socket.send(JSON.stringify(payload));
-        }
-        catch (_err)
-        {
-        }
-      }
-      else if (client.kind === 'sse')
-      {
-        sendSse(client, payload);
-      }
+      return 'image/png';
+    }
+    if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP')
+    {
+      return 'image/webp';
     }
   }
+  return 'image/png';
 }
 
-function isPriorityMessage(message)
+const rawParser = express.raw({
+  type: () => true,
+  limit: MAX_IMAGE_BYTES
+});
+
+function handlePutSnapshot(req, res)
 {
-  if (!message || typeof message.type !== 'string')
+  const roomId = parseRoom(req);
+  if (!roomId)
   {
-    return false;
+    sendJson(res, 400, { error: 'bad_request' });
+    return;
   }
-  return message.type === 'hello'
-    || message.type === 'stroke'
-    || message.type === 'erase'
-    || message.type === 'undo'
-    || message.type === 'redo'
-    || message.type === 'clear'
-    || message.type === 'cancel-live'
-    || message.type === 'resync';
+  const senderId = String(req.headers['x-client-id'] || '').slice(0, 64);
+  const empty = String(req.headers['x-empty'] || '') === '1';
+  const width = Number(req.headers['x-board-width'] || 0);
+  const height = Number(req.headers['x-board-height'] || 0);
+  const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  const result = hub.putSnapshot(roomId, {
+    senderId,
+    empty,
+    width,
+    height,
+    buffer: empty ? null : buffer,
+    mimeType: detectMime(req, buffer)
+  });
+  if (result.error)
+  {
+    const status = result.error === 'too_large' ? 413
+      : result.error === 'room_unavailable' ? 503
+        : 400;
+    sendJson(res, status, { error: result.error });
+    return;
+  }
+  broadcastSnapshotEvent(roomId, result.event);
+  sendJson(res, 200, { ok: true, version: result.version });
 }
 
-function isDurableMessage(message)
+app.put('/api/snapshot', rawParser, handlePutSnapshot);
+app.post('/api/snapshot', rawParser, handlePutSnapshot);
+
+app.get('/api/snapshot/meta', (req, res) =>
 {
-  if (!message || typeof message.type !== 'string')
+  const roomId = parseRoom(req);
+  if (!roomId)
   {
-    return false;
+    sendJson(res, 400, { error: 'bad_request' });
+    return;
   }
-  // Never silently drop commits or hello — lost strokes disappear after reload.
-  // Resync is rate-limited separately so snapshot floods cannot bypass budgets.
-  return message.type === 'hello'
-    || message.type === 'stroke'
-    || message.type === 'cancel-live';
-}
+  const meta = hub.getMeta(roomId);
+  sendJson(res, 200, meta);
+});
 
-const httpRate = new Map();
-
-function allowHttpClient(clientId)
+app.get('/api/snapshot/image', (req, res) =>
 {
-  const now = Date.now();
-  let entry = httpRate.get(clientId);
-  if (!entry || now - entry.at > 1000)
+  const roomId = parseRoom(req);
+  if (!roomId)
   {
-    entry = { at: now, count: 0 };
-    httpRate.set(clientId, entry);
+    sendJson(res, 400, { error: 'bad_request' });
+    return;
   }
-  entry.count += 1;
-  return entry.count <= 120;
-}
+  const image = hub.getImage(roomId);
+  if (!image)
+  {
+    sendJson(res, 400, { error: 'bad_request' });
+    return;
+  }
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Snapshot-Version', String(image.version));
+  if (image.empty || !image.buffer)
+  {
+    res.status(204).end();
+    return;
+  }
+  const want = req.query.v != null ? Number(req.query.v) : null;
+  if (want != null && Number.isFinite(want) && want !== image.version)
+  {
+    // Still return current bytes; clients compare meta/version.
+  }
+  res.set('Content-Type', image.mimeType || 'image/png');
+  res.status(200).send(image.buffer);
+});
 
 app.get('/api/stream', (req, res) =>
 {
-  const roomId = String(req.query.room || '');
-  const role = req.query.view === '1' ? 'viewer' : 'editor';
-  // Accept both `client` and `clientId` (diagnostics / older probes).
+  const roomId = parseRoom(req);
   const clientId = String(req.query.client || req.query.clientId || '').slice(0, 64);
-  if (!isRoomId(roomId) || !clientId)
+  if (!roomId || !clientId)
   {
-    res.status(400).json({ error: 'bad_request' });
+    sendJson(res, 400, { error: 'bad_request' });
     return;
   }
-
-  const client = { id: clientId, role, kind: 'sse', res };
-  const room = hub.join(roomId, client);
-  if (!room)
+  const client = { id: clientId, res, touchedAt: Date.now() };
+  const meta = hub.subscribe(roomId, client);
+  if (!meta)
   {
-    res.status(503).json({ error: 'room_unavailable' });
+    sendJson(res, 400, { error: 'bad_request' });
     return;
   }
-
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -144,8 +190,8 @@ app.get('/api/stream', (req, res) =>
     'X-Accel-Buffering': 'no'
   });
   res.write('\n');
-  sendSse(client, hub.snapshot(room));
-  sseClients.set(clientId, { client, room });
+  sendSse(client, { type: 'hello', room: roomId, client: clientId });
+  sendSse(client, Object.assign({ type: 'snapshot-meta' }, meta));
 
   const heartbeat = setInterval(() =>
   {
@@ -158,140 +204,25 @@ app.get('/api/stream', (req, res) =>
   req.on('close', () =>
   {
     clearInterval(heartbeat);
-    const ended = hub.leave(room, client) || [];
-    sseClients.delete(clientId);
-    if (ended.length)
-    {
-      broadcast(room, ended);
-    }
+    hub.unsubscribe(roomId, client);
   });
 });
 
-app.post('/api/message', (req, res) =>
+// Friendly SPA fallback for unknown API routes
+app.use((req, res, next) =>
 {
-  const roomId = String(req.body && req.body.room || '');
-  const clientId = String(req.body && (req.body.client || req.body.clientId) || '').slice(0, 64);
-  const message = req.body && req.body.message;
-  const entry = sseClients.get(clientId);
-  if (!isRoomId(roomId) || !entry || entry.room.id !== roomId)
+  if (req.path.startsWith('/api/'))
   {
-    res.status(400).json({ error: 'bad_request' });
+    sendJson(res, 404, { error: 'not_found' });
     return;
   }
-  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live')))
-  {
-    res.status(429).json({ error: 'rate_limited' });
-    return;
-  }
-  const events = hub.handle(entry.room, entry.client, message);
-  broadcast(entry.room, events);
-  res.json({ ok: true });
+  next();
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_MESSAGE_BYTES });
-
-wss.on('connection', (socket) =>
-{
-  const client = {
-    id: null,
-    role: 'editor',
-    kind: 'ws',
-    socket,
-    room: null,
-    lastAt: Date.now(),
-    count: 0,
-    priorityCount: 0
-  };
-
-  socket.on('message', (raw) =>
-  {
-    let message;
-    try
-    {
-      message = JSON.parse(String(raw));
-    }
-    catch (_err)
-    {
-      return;
-    }
-
-    const priority = isPriorityMessage(message);
-    const durable = isDurableMessage(message);
-    const now = Date.now();
-    if (now - client.lastAt > 1000)
-    {
-      client.lastAt = now;
-      client.count = 0;
-      client.priorityCount = 0;
-    }
-    if (priority)
-    {
-      client.priorityCount = (client.priorityCount || 0) + 1;
-      // Rate-limit undo/erase/clear floods, but never drop stroke commits.
-      if (!durable && client.priorityCount > 48)
-      {
-        return;
-      }
-    }
-    else
-    {
-      client.count += 1;
-      if (client.count > 72)
-      {
-        return;
-      }
-    }
-
-    if (!client.room)
-    {
-      if (!message || message.type !== 'hello' || !isRoomId(message.room))
-      {
-        socket.close();
-        return;
-      }
-      const clientId = typeof message.client === 'string' ? message.client.slice(0, 64) : '';
-      if (!clientId)
-      {
-        socket.close();
-        return;
-      }
-      client.id = clientId;
-      client.role = message.view ? 'viewer' : 'editor';
-      const room = hub.join(message.room, client);
-      if (!room)
-      {
-        socket.send(JSON.stringify({ type: 'error', error: 'room_unavailable' }));
-        socket.close();
-        return;
-      }
-      client.room = room;
-      socket.send(JSON.stringify(hub.snapshot(room)));
-      return;
-    }
-
-    const events = hub.handle(client.room, client, message);
-    broadcast(client.room, events);
-  });
-
-  socket.on('error', () =>
-  {
-  });
-
-  socket.on('close', () =>
-  {
-    if (client.room)
-    {
-      const ended = hub.leave(client.room, client) || [];
-      if (ended.length)
-      {
-        broadcast(client.room, ended);
-      }
-    }
-  });
-});
-
 server.listen(PORT, '0.0.0.0', () =>
 {
   console.log(`Mel chalkboard listening on http://127.0.0.1:${PORT}`);
 });
+
+module.exports = { app, hub, isRoomId };
