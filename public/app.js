@@ -47,6 +47,11 @@
   let viewTimer = 0;
   let toastTimer = 0;
   let dpr = 1;
+  const pendingAcks = new Map();
+  const outboundQueue = [];
+  const MAX_WIRE_POINTS = 480;
+  const ACK_RETRY_MS = 900;
+  const ACK_MAX_ATTEMPTS = 6;
 
   const ui = {
     toolbar: document.getElementById('toolbar'),
@@ -231,12 +236,45 @@
     toastTimer = setTimeout(() => ui.toast.classList.add('hidden'), 2200);
   }
 
-  function send(message)
+  function wireStroke(stroke)
+  {
+    const epsilon = Math.max(0.8, 1.35 / Math.max(0.25, state.scale));
+    return {
+      id: stroke.id,
+      color: stroke.color,
+      width: stroke.width,
+      type: 'chalk',
+      points: Geo.simplifyForSync(stroke.points, epsilon, MAX_WIRE_POINTS)
+    };
+  }
+
+  function flushOutbound()
+  {
+    if (!outboundQueue.length)
+    {
+      return;
+    }
+    const queued = outboundQueue.splice(0, outboundQueue.length);
+    for (const message of queued)
+    {
+      dispatchSend(message);
+    }
+  }
+
+  function dispatchSend(message)
   {
     if (socket && socket.readyState === 1)
     {
-      socket.send(JSON.stringify(message));
-      return;
+      try
+      {
+        socket.send(JSON.stringify(message));
+        return true;
+      }
+      catch (_err)
+      {
+        outboundQueue.push(message);
+        return false;
+      }
     }
     if (eventSource)
     {
@@ -248,13 +286,78 @@
           client: state.clientId,
           message
         })
-      }).catch(() => {});
+      }).then((res) =>
+      {
+        if (!res.ok)
+        {
+          outboundQueue.push(message);
+        }
+      }).catch(() =>
+      {
+        outboundQueue.push(message);
+      });
+      return true;
     }
+    outboundQueue.push(message);
+    return false;
+  }
+
+  function send(message)
+  {
+    dispatchSend(message);
+  }
+
+  function clearAckTimer(entry)
+  {
+    if (entry && entry.timer)
+    {
+      clearTimeout(entry.timer);
+      entry.timer = 0;
+    }
+  }
+
+  function scheduleAckRetry(id)
+  {
+    const entry = pendingAcks.get(id);
+    if (!entry)
+    {
+      return;
+    }
+    clearAckTimer(entry);
+    entry.timer = setTimeout(() =>
+    {
+      const current = pendingAcks.get(id);
+      if (!current)
+      {
+        return;
+      }
+      current.attempts += 1;
+      if (current.attempts > ACK_MAX_ATTEMPTS)
+      {
+        pendingAcks.delete(id);
+        return;
+      }
+      send({ type: 'stroke', stroke: current.wire });
+      scheduleAckRetry(id);
+    }, ACK_RETRY_MS);
+  }
+
+  function queueStrokeCommit(stroke)
+  {
+    const wire = wireStroke(stroke);
+    const prev = pendingAcks.get(stroke.id);
+    clearAckTimer(prev);
+    pendingAcks.set(stroke.id, { wire, attempts: 0, timer: 0 });
+    send({ type: 'stroke', stroke: wire });
+    scheduleAckRetry(stroke.id);
   }
 
   function applySnapshot(message)
   {
-    state.strokes = Array.isArray(message.strokes) ? message.strokes : [];
+    const incoming = Array.isArray(message.strokes) ? message.strokes : [];
+    const serverIds = new Set(incoming.map((stroke) => stroke.id));
+    const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id));
+    state.strokes = incoming.concat(unsynced);
     state.liveRemote = new Map();
     for (const stroke of message.live || [])
     {
@@ -272,6 +375,10 @@
     }
     syncHistoryButtons();
     requestRender();
+    for (const stroke of unsynced)
+    {
+      queueStrokeCommit(stroke);
+    }
   }
 
   function applyRemote(message)
@@ -292,10 +399,48 @@
       {
         state.strokes.push(message.stroke);
       }
+      const pending = pendingAcks.get(message.stroke.id);
+      if (pending)
+      {
+        clearAckTimer(pending);
+        pendingAcks.delete(message.stroke.id);
+      }
       state.canUndo = message.canUndo !== false;
       state.canRedo = false;
       syncHistoryButtons();
       requestRender();
+      return;
+    }
+    if (message.type === 'stroke-ack')
+    {
+      const pending = pendingAcks.get(message.id);
+      if (pending)
+      {
+        clearAckTimer(pending);
+        pendingAcks.delete(message.id);
+      }
+      return;
+    }
+    if (message.type === 'stroke-nack')
+    {
+      const pending = pendingAcks.get(message.id);
+      if (!pending)
+      {
+        return;
+      }
+      if (message.reason === 'invalid' || pending.attempts >= ACK_MAX_ATTEMPTS)
+      {
+        clearAckTimer(pending);
+        pendingAcks.delete(message.id);
+        return;
+      }
+      pending.attempts += 1;
+      pending.wire = {
+        ...pending.wire,
+        points: Geo.simplifyForSync(pending.wire.points, 2.4, Math.max(64, Math.floor(MAX_WIRE_POINTS / 2)))
+      };
+      send({ type: 'stroke', stroke: pending.wire });
+      scheduleAckRetry(message.id);
       return;
     }
     if (message.type === 'live')
@@ -328,6 +473,11 @@
     {
       state.strokes = message.strokes || [];
       state.liveRemote.clear();
+      for (const entry of pendingAcks.values())
+      {
+        clearAckTimer(entry);
+      }
+      pendingAcks.clear();
       state.canUndo = !!message.canUndo;
       state.canRedo = !!message.canRedo;
       syncHistoryButtons();
@@ -394,6 +544,12 @@
         client: state.clientId,
         view: viewMode
       }));
+      flushOutbound();
+      for (const [id, entry] of pendingAcks)
+      {
+        send({ type: 'stroke', stroke: entry.wire });
+        scheduleAckRetry(id);
+      }
       scheduleViewportSend();
     });
     ws.addEventListener('message', (event) =>
@@ -418,7 +574,13 @@
     });
     ws.addEventListener('error', () =>
     {
-      ws.close();
+      try
+      {
+        ws.close();
+      }
+      catch (_err)
+      {
+      }
     });
   }
 
@@ -535,7 +697,8 @@
     }
     const point = worldFromEvent(event);
     const last = state.current.points[state.current.points.length - 1];
-    const minDist = 1.1 / state.scale;
+    const touchBoost = event.pointerType === 'touch' ? 1.45 : 1;
+    const minDist = (1.15 * touchBoost) / state.scale;
     if (Math.hypot(point.x - last.x, point.y - last.y) < minDist)
     {
       return;
@@ -563,14 +726,16 @@
     {
       return;
     }
+    const pointCount = state.current.points.length;
+    const delay = pointCount > 250 ? 80 : 45;
     liveTimer = setTimeout(() =>
     {
       liveTimer = 0;
       if (state.current)
       {
-        send({ type: 'live', stroke: state.current });
+        send({ type: 'live', stroke: wireStroke(state.current) });
       }
-    }, 40);
+    }, delay);
   }
 
   function finishDraw()
@@ -589,7 +754,7 @@
     state.canUndo = true;
     state.canRedo = false;
     syncHistoryButtons();
-    send({ type: 'stroke', stroke });
+    queueStrokeCommit(stroke);
     requestRender();
   }
 
@@ -1127,6 +1292,11 @@
     document.getElementById('confirmClearYes').addEventListener('click', () =>
     {
       ui.confirmClear.classList.add('hidden');
+      for (const entry of pendingAcks.values())
+      {
+        clearAckTimer(entry);
+      }
+      pendingAcks.clear();
       send({ type: 'clear' });
     });
 

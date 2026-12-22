@@ -166,6 +166,66 @@
     return false;
   }
 
+  function pointSegDist(point, a, b)
+  {
+    return distToSegment(point.x, point.y, a.x, a.y, b.x, b.y);
+  }
+
+  function simplifyRdp(points, epsilon)
+  {
+    if (!Array.isArray(points) || points.length <= 2)
+    {
+      return Array.isArray(points) ? points.slice() : [];
+    }
+    let maxDist = 0;
+    let index = 0;
+    const end = points.length - 1;
+    for (let i = 1; i < end; i++)
+    {
+      const dist = pointSegDist(points[i], points[0], points[end]);
+      if (dist > maxDist)
+      {
+        index = i;
+        maxDist = dist;
+      }
+    }
+    if (maxDist > epsilon)
+    {
+      const left = simplifyRdp(points.slice(0, index + 1), epsilon);
+      const right = simplifyRdp(points.slice(index), epsilon);
+      return left.slice(0, -1).concat(right);
+    }
+    return [points[0], points[end]];
+  }
+
+  function subsamplePoints(points, maxPoints)
+  {
+    if (!Array.isArray(points) || points.length <= maxPoints)
+    {
+      return Array.isArray(points) ? points.slice() : [];
+    }
+    if (maxPoints < 2)
+    {
+      return points.slice(0, 1);
+    }
+    const out = [];
+    const last = points.length - 1;
+    for (let i = 0; i < maxPoints; i++)
+    {
+      const idx = Math.round((i * last) / (maxPoints - 1));
+      out.push(points[idx]);
+    }
+    return out;
+  }
+
+  function simplifyForSync(points, epsilon, maxPoints)
+  {
+    const eps = epsilon == null ? 1.25 : epsilon;
+    const cap = maxPoints == null ? 480 : maxPoints;
+    const simplified = simplifyRdp(points, eps);
+    return subsamplePoints(simplified, cap);
+  }
+
   const api = {
     MIN_SCALE,
     MAX_SCALE,
@@ -182,7 +242,10 @@
     strokeBounds,
     fitBounds,
     distToSegment,
-    strokeHits
+    strokeHits,
+    simplifyRdp,
+    subsamplePoints,
+    simplifyForSync
   };
 
   if (typeof module !== 'undefined' && module.exports)

@@ -112,6 +112,88 @@ test('editor stroke reaches the mirror and undo clears it', async () =>
   }
 });
 
+test('dense long strokes still reach the mirror under live update flood', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await waitFor(() => true, 10);
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'denseroom';
+    const editor = await openClient(port, room, 'editor-dense', false);
+    const mirror = await openClient(port, room, 'mirror-dense', true);
+
+    const longIds = [];
+    for (let s = 0; s < 12; s++)
+    {
+      const points = [];
+      const count = s % 4 === 0 ? 8 : 1100;
+      for (let i = 0; i < count; i++)
+      {
+        points.push({ x: i * 0.55 + s * 3, y: Math.sin(i / 10) * 18 + s });
+      }
+      const stroke = {
+        id: 'dense-' + s,
+        color: '#f5f5f0',
+        width: 4.6,
+        type: 'chalk',
+        points
+      };
+      if (count > 20)
+      {
+        longIds.push(stroke.id);
+        for (let step = 1; step <= 12; step++)
+        {
+          editor.ws.send(JSON.stringify({
+            type: 'live',
+            stroke: {
+              ...stroke,
+              points: points.slice(0, Math.max(2, Math.floor((points.length * step) / 12)))
+            }
+          }));
+        }
+      }
+      editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+    }
+
+    for (const id of longIds)
+    {
+      await waitFor(() => mirror.messages.some((item) => item.type === 'stroke' && item.stroke.id === id), 4000);
+    }
+    const shortOk = mirror.messages.some((item) => item.type === 'stroke' && item.stroke.id === 'dense-0');
+    assert.equal(shortOk, true);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
 test('default main room syncs between two clients without custom room ids', async () =>
 {
   const port = 3900 + Math.floor(Math.random() * 200);

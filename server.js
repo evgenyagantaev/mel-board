@@ -41,17 +41,29 @@ function broadcast(room, events)
   for (const event of events)
   {
     const skip = event.except;
+    const only = event.only;
     const payload = { ...event };
     delete payload.except;
+    delete payload.only;
     for (const client of room.clients)
     {
       if (skip && client.id === skip)
       {
         continue;
       }
+      if (only && client.id !== only)
+      {
+        continue;
+      }
       if (client.kind === 'ws' && client.socket.readyState === 1)
       {
-        client.socket.send(JSON.stringify(payload));
+        try
+        {
+          client.socket.send(JSON.stringify(payload));
+        }
+        catch (_err)
+        {
+        }
       }
       else if (client.kind === 'sse')
       {
@@ -59,6 +71,21 @@ function broadcast(room, events)
       }
     }
   }
+}
+
+function isPriorityMessage(message)
+{
+  if (!message || typeof message.type !== 'string')
+  {
+    return false;
+  }
+  return message.type === 'hello'
+    || message.type === 'stroke'
+    || message.type === 'erase'
+    || message.type === 'undo'
+    || message.type === 'redo'
+    || message.type === 'clear'
+    || message.type === 'cancel-live';
 }
 
 app.get('/api/stream', (req, res) =>
@@ -138,6 +165,17 @@ wss.on('connection', (socket) =>
 
   socket.on('message', (raw) =>
   {
+    let message;
+    try
+    {
+      message = JSON.parse(String(raw));
+    }
+    catch (_err)
+    {
+      return;
+    }
+
+    const priority = isPriorityMessage(message);
     const now = Date.now();
     if (now - client.lastAt > 1000)
     {
@@ -145,17 +183,8 @@ wss.on('connection', (socket) =>
       client.count = 0;
     }
     client.count += 1;
-    if (client.count > 80)
-    {
-      return;
-    }
-
-    let message;
-    try
-    {
-      message = JSON.parse(String(raw));
-    }
-    catch (_err)
+    // Drop only low-priority live/viewport flood; never drop stroke commits.
+    if (!priority && client.count > 80)
     {
       return;
     }
@@ -189,6 +218,10 @@ wss.on('connection', (socket) =>
 
     const events = hub.handle(client.room, client, message);
     broadcast(client.room, events);
+  });
+
+  socket.on('error', () =>
+  {
   });
 
   socket.on('close', () =>

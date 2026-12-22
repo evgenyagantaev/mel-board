@@ -32,6 +32,20 @@ test('nascent stroke is cancelled for a quick second finger', () =>
   assert.equal(Geo.shouldCancelNascentStroke(1000, 1200, 40, 8), false);
 });
 
+test('simplifyForSync keeps endpoints and caps point count', () =>
+{
+  const points = [];
+  for (let i = 0; i < 1200; i++)
+  {
+    points.push({ x: i, y: Math.sin(i / 12) * 40 });
+  }
+  const simplified = Geo.simplifyForSync(points, 1.2, 200);
+  assert.ok(simplified.length <= 200);
+  assert.ok(simplified.length >= 2);
+  assert.equal(simplified[0].x, points[0].x);
+  assert.equal(simplified[simplified.length - 1].x, points[points.length - 1].x);
+});
+
 test('fit all keeps content inside the viewport', () =>
 {
   const bounds = { minX: -100, minY: -50, maxX: 300, maxY: 150 };

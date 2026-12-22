@@ -1,0 +1,89 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  sanitizeStroke,
+  createRoomHub,
+  MAX_POINTS,
+  MAX_ROOM_POINTS
+} = require('../lib/rooms');
+
+function makeStroke(id, pointCount, overrides)
+{
+  const points = [];
+  for (let i = 0; i < pointCount; i++)
+  {
+    points.push({ x: i * 0.5, y: Math.sin(i / 9) * 12 });
+  }
+  return {
+    id,
+    color: '#f5f5f0',
+    width: 4.6,
+    type: 'chalk',
+    points,
+    ...(overrides || {})
+  };
+}
+
+test('sanitizeStroke truncates oversized point arrays instead of rejecting', () =>
+{
+  const stroke = makeStroke('big', MAX_POINTS + 400);
+  const clean = sanitizeStroke(stroke);
+  assert.ok(clean);
+  assert.equal(clean.points.length, MAX_POINTS);
+  assert.equal(clean.points[0].x, stroke.points[0].x);
+  assert.equal(
+    clean.points[clean.points.length - 1].x,
+    stroke.points[stroke.points.length - 1].x
+  );
+});
+
+test('stroke commits survive live floods and return ack to editor', () =>
+{
+  const hub = createRoomHub();
+  const room = hub.join('roomack1', { id: 'editor', role: 'editor', kind: 'ws' });
+  assert.ok(room);
+
+  for (let i = 0; i < 120; i++)
+  {
+    hub.handle(room, { id: 'editor', role: 'editor' }, {
+      type: 'live',
+      stroke: makeStroke('temp-live', 40)
+    });
+  }
+
+  const stroke = makeStroke('commit-1', 900);
+  const events = hub.handle(room, { id: 'editor', role: 'editor' }, {
+    type: 'stroke',
+    stroke
+  });
+  assert.ok(events.some((event) => event.type === 'stroke' && event.stroke.id === 'commit-1'));
+  assert.ok(events.some((event) => event.type === 'stroke-ack' && event.id === 'commit-1' && event.only === 'editor'));
+  assert.equal(room.strokes.some((item) => item.id === 'commit-1'), true);
+});
+
+test('room enforces total point budget across strokes', () =>
+{
+  const hub = createRoomHub();
+  const room = hub.join('roomcap1', { id: 'editor', role: 'editor', kind: 'ws' });
+  const fat = makeStroke('fat-1', Math.min(MAX_POINTS, 2000));
+  let accepted = 0;
+  while (accepted < 200)
+  {
+    const stroke = makeStroke('fat-' + accepted, fat.points.length);
+    const events = hub.handle(room, { id: 'editor', role: 'editor' }, { type: 'stroke', stroke });
+    if (events.some((event) => event.type === 'stroke-nack'))
+    {
+      break;
+    }
+    if (!events.some((event) => event.type === 'stroke'))
+    {
+      break;
+    }
+    accepted += 1;
+  }
+  assert.ok(accepted > 0);
+  assert.ok(hub.countRoomPoints(room) <= MAX_ROOM_POINTS);
+  const overflow = makeStroke('overflow', fat.points.length);
+  const blocked = hub.handle(room, { id: 'editor', role: 'editor' }, { type: 'stroke', stroke: overflow });
+  assert.ok(blocked.some((event) => event.type === 'stroke-nack' && event.reason === 'limit'));
+});
