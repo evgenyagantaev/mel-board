@@ -61,6 +61,44 @@ test('stroke commits survive live floods and return ack to editor', () =>
   assert.equal(room.strokes.some((item) => item.id === 'commit-1'), true);
 });
 
+test('undo history is capped by entry and point budget', () =>
+{
+  const hub = createRoomHub();
+  const room = hub.join('undocap1', { id: 'editor', role: 'editor', kind: 'ws' });
+  for (let i = 0; i < 80; i++)
+  {
+    hub.handle(room, { id: 'editor', role: 'editor' }, {
+      type: 'stroke',
+      stroke: makeStroke('u-' + i, 800)
+    });
+  }
+  assert.ok(room.undo.length <= 40);
+  let undoPoints = 0;
+  for (const op of room.undo)
+  {
+    undoPoints += op.stroke ? op.stroke.points.length : 0;
+  }
+  assert.ok(undoPoints <= 60000);
+  hub.handle(room, { id: 'editor', role: 'editor' }, { type: 'clear' });
+  assert.ok(room.undo.length <= 40);
+  undoPoints = 0;
+  for (const op of room.undo)
+  {
+    if (op.type === 'clear' || op.type === 'erase')
+    {
+      for (const stroke of op.strokes || [])
+      {
+        undoPoints += stroke.points.length;
+      }
+    }
+    else if (op.stroke)
+    {
+      undoPoints += op.stroke.points.length;
+    }
+  }
+  assert.ok(undoPoints <= 60000);
+});
+
 test('disconnect clears the sender live strokes for peers', () =>
 {
   const hub = createRoomHub();

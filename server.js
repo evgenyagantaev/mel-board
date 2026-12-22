@@ -164,7 +164,8 @@ wss.on('connection', (socket) =>
     socket,
     room: null,
     lastAt: Date.now(),
-    count: 0
+    count: 0,
+    priorityCount: 0
   };
 
   socket.on('message', (raw) =>
@@ -185,12 +186,24 @@ wss.on('connection', (socket) =>
     {
       client.lastAt = now;
       client.count = 0;
+      client.priorityCount = 0;
     }
-    client.count += 1;
-    // Drop only low-priority live/viewport flood; never drop stroke commits.
-    if (!priority && client.count > 80)
+    if (priority)
     {
-      return;
+      client.priorityCount = (client.priorityCount || 0) + 1;
+      // Cap commits/undo/clear too — handwriting fits under this; floods do not.
+      if (client.priorityCount > 48)
+      {
+        return;
+      }
+    }
+    else
+    {
+      client.count += 1;
+      if (client.count > 72)
+      {
+        return;
+      }
     }
 
     if (!client.room)
