@@ -49,9 +49,14 @@
   let dpr = 1;
   const pendingAcks = new Map();
   const outboundQueue = [];
-  const MAX_WIRE_POINTS = 480;
   const ACK_RETRY_MS = 900;
-  const ACK_MAX_ATTEMPTS = 6;
+  const ACK_MAX_ATTEMPTS = 8;
+  const syncDebug = {
+    lastCommitPoints: [],
+    lastWirePoints: [],
+    droppedCancel: 0,
+    pointerCancels: 0
+  };
 
   const ui = {
     toolbar: document.getElementById('toolbar'),
@@ -238,13 +243,16 @@
 
   function wireStroke(stroke)
   {
-    const epsilon = Math.max(0.8, 1.35 / Math.max(0.25, state.scale));
+    // Send the full point path. Aggressive RDP (epsilon ~1+) was collapsing
+    // real handwriting curves to 1–2 points on the mirror while the tablet
+    // kept the dense local stroke — the exact "ошмётки" failure mode.
+    const points = Array.isArray(stroke.points) ? stroke.points.slice(0, 2500) : [];
     return {
       id: stroke.id,
       color: stroke.color,
       width: stroke.width,
       type: 'chalk',
-      points: Geo.simplifyForSync(stroke.points, epsilon, MAX_WIRE_POINTS)
+      points
     };
   }
 
@@ -348,6 +356,13 @@
     const prev = pendingAcks.get(stroke.id);
     clearAckTimer(prev);
     pendingAcks.set(stroke.id, { wire, attempts: 0, timer: 0 });
+    syncDebug.lastCommitPoints.push(stroke.points.length);
+    syncDebug.lastWirePoints.push(wire.points.length);
+    if (syncDebug.lastCommitPoints.length > 40)
+    {
+      syncDebug.lastCommitPoints.shift();
+      syncDebug.lastWirePoints.shift();
+    }
     send({ type: 'stroke', stroke: wire });
     scheduleAckRetry(stroke.id);
   }
@@ -428,17 +443,13 @@
       {
         return;
       }
-      if (message.reason === 'invalid' || pending.attempts >= ACK_MAX_ATTEMPTS)
+      if (message.reason === 'invalid' || message.reason === 'limit' || pending.attempts >= ACK_MAX_ATTEMPTS)
       {
         clearAckTimer(pending);
         pendingAcks.delete(message.id);
         return;
       }
       pending.attempts += 1;
-      pending.wire = {
-        ...pending.wire,
-        points: Geo.simplifyForSync(pending.wire.points, 2.4, Math.max(64, Math.floor(MAX_WIRE_POINTS / 2)))
-      };
       send({ type: 'stroke', stroke: pending.wire });
       scheduleAckRetry(message.id);
       return;
@@ -446,6 +457,11 @@
     if (message.type === 'live')
     {
       if (state.current && message.stroke.id === state.current.id)
+      {
+        return;
+      }
+      // Never let a stale/partial live overlay replace an already-committed stroke.
+      if (state.strokes.some((stroke) => stroke.id === message.stroke.id))
       {
         return;
       }
@@ -727,7 +743,9 @@
       return;
     }
     const pointCount = state.current.points.length;
-    const delay = pointCount > 250 ? 80 : 45;
+    // Keep live previews lighter than commits; still send the full current path
+    // so the mirror never sticks on a 1–2 point prefix if a commit is delayed.
+    const delay = pointCount > 400 ? 90 : (pointCount > 120 ? 60 : 45);
     liveTimer = setTimeout(() =>
     {
       liveTimer = 0;
@@ -913,6 +931,45 @@
       || event.buttons === 4;
   }
 
+  function isDrawPointer(pointerId)
+  {
+    return !!(drawSession && drawSession.pointerId === pointerId);
+  }
+
+  function endDrawForPointer(pointerId, fromCancel)
+  {
+    if (!isDrawPointer(pointerId) || gesture !== 'draw')
+    {
+      return;
+    }
+    if (fromCancel)
+    {
+      syncDebug.pointerCancels += 1;
+      const cancel = Geo.shouldCancelNascentStroke(
+        drawSession.startedAt,
+        performance.now(),
+        drawSession.moved,
+        state.current ? state.current.points.length : 0
+      );
+      // Palm rejection / OS cancel on a nascent mark should not leave a dot.
+      // A longer intentional stroke is committed so ink is not lost.
+      if (cancel)
+      {
+        syncDebug.droppedCancel += 1;
+        cancelDraw();
+      }
+      else
+      {
+        finishDraw();
+      }
+    }
+    else
+    {
+      finishDraw();
+    }
+    gesture = null;
+  }
+
   function onPointerDown(event)
   {
     if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 1)
@@ -930,21 +987,25 @@
 
     if (pointers.size >= 2)
     {
-      if (drawSession)
+      // If we are already drawing with one finger/stylus, a second contact is
+      // often a resting palm on Android — do not commit a 1–2 point fragment.
+      if (drawSession && state.current)
       {
         const cancel = Geo.shouldCancelNascentStroke(
           drawSession.startedAt,
           performance.now(),
           drawSession.moved,
-          state.current ? state.current.points.length : 0
+          state.current.points.length
         );
-        if (cancel)
+        if (cancel || state.current.points.length <= 3)
         {
           cancelDraw();
+          gesture = null;
         }
         else
         {
           finishDraw();
+          gesture = null;
         }
       }
       if (eraseSession)
@@ -1009,6 +1070,10 @@
 
     if (gesture === 'pan')
     {
+      if (panSession && panSession.pointerId != null && panSession.pointerId !== event.pointerId)
+      {
+        return;
+      }
       movePan(event);
       event.preventDefault();
       return;
@@ -1021,6 +1086,10 @@
     }
     if (gesture === 'draw')
     {
+      if (!isDrawPointer(event.pointerId))
+      {
+        return;
+      }
       addDrawPoint(event);
       event.preventDefault();
     }
@@ -1054,17 +1123,65 @@
 
     if (gesture === 'draw')
     {
-      finishDraw();
+      endDrawForPointer(event.pointerId, false);
     }
     else if (gesture === 'erase')
     {
       finishErase();
+      gesture = null;
     }
     else if (gesture === 'pan')
     {
       endPan();
+      gesture = null;
     }
-    gesture = null;
+    else
+    {
+      gesture = null;
+    }
+    if (pointers.size === 0)
+    {
+      ignoreDrawUntilUp = false;
+    }
+  }
+
+  function onPointerCancel(event)
+  {
+    if (!pointers.has(event.pointerId))
+    {
+      return;
+    }
+    pointers.delete(event.pointerId);
+
+    if (gesture === 'pinch')
+    {
+      pinchSession = null;
+      gesture = null;
+      if (pointers.size === 0)
+      {
+        ignoreDrawUntilUp = false;
+      }
+      return;
+    }
+
+    if (gesture === 'draw')
+    {
+      endDrawForPointer(event.pointerId, true);
+    }
+    else if (gesture === 'erase')
+    {
+      finishErase();
+      gesture = null;
+    }
+    else if (gesture === 'pan')
+    {
+      endPan();
+      gesture = null;
+    }
+    else
+    {
+      gesture = null;
+    }
     if (pointers.size === 0)
     {
       ignoreDrawUntilUp = false;
@@ -1343,7 +1460,8 @@
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerCancel);
+    canvas.addEventListener('lostpointercapture', onPointerCancel);
     canvas.addEventListener('contextmenu', (event) => event.preventDefault());
     canvas.addEventListener('wheel', (event) =>
     {
@@ -1417,7 +1535,18 @@
         current: state.current,
         viewMode,
         follow: state.follow,
-        connected: state.connected
+        connected: state.connected,
+        pendingAcks: pendingAcks.size,
+        strokePointCounts: state.strokes.map((stroke) => stroke.points.length)
+      };
+    },
+    getSyncDebug()
+    {
+      return {
+        ...syncDebug,
+        pendingAcks: pendingAcks.size,
+        outboundQueue: outboundQueue.length,
+        strokePointCounts: state.strokes.map((stroke) => stroke.points.length)
       };
     },
     exportCanvas,

@@ -46,6 +46,20 @@ test('simplifyForSync keeps endpoints and caps point count', () =>
   assert.equal(simplified[simplified.length - 1].x, points[points.length - 1].x);
 });
 
+test('high RDP epsilon collapses shallow handwriting curves to two points', () =>
+{
+  const points = [];
+  for (let i = 0; i < 80; i++)
+  {
+    points.push({ x: i * 0.15, y: Math.sin(i) * 0.4 });
+  }
+  const collapsed = Geo.simplifyForSync(points, 0.8, 480);
+  assert.equal(collapsed.length, 2);
+  // Sync path must not use this aggressive epsilon for wire strokes.
+  const gentle = Geo.simplifyForSync(points, 0.15, 2500);
+  assert.ok(gentle.length > 10);
+});
+
 test('fit all keeps content inside the viewport', () =>
 {
   const bounds = { minX: -100, minY: -50, maxX: 300, maxY: 150 };

@@ -61,6 +61,23 @@ test('stroke commits survive live floods and return ack to editor', () =>
   assert.equal(room.strokes.some((item) => item.id === 'commit-1'), true);
 });
 
+test('disconnect clears the sender live strokes for peers', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const mirror = { id: 'mirror', role: 'viewer', kind: 'ws' };
+  const room = hub.join('liveown1', editor);
+  hub.join('liveown1', mirror);
+  hub.handle(room, editor, {
+    type: 'live',
+    stroke: makeStroke('live-temp', 40)
+  });
+  assert.equal(room.live.has('live-temp'), true);
+  const ended = hub.leave(room, editor);
+  assert.equal(room.live.has('live-temp'), false);
+  assert.ok(ended.some((event) => event.type === 'live-end' && event.id === 'live-temp'));
+});
+
 test('room enforces total point budget across strokes', () =>
 {
   const hub = createRoomHub();

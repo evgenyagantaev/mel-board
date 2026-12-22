@@ -127,8 +127,12 @@ app.get('/api/stream', (req, res) =>
   req.on('close', () =>
   {
     clearInterval(heartbeat);
-    hub.leave(room, client);
+    const ended = hub.leave(room, client) || [];
     sseClients.delete(clientId);
+    if (ended.length)
+    {
+      broadcast(room, ended);
+    }
   });
 });
 
@@ -228,7 +232,11 @@ wss.on('connection', (socket) =>
   {
     if (client.room)
     {
-      hub.leave(client.room, client);
+      const ended = hub.leave(client.room, client) || [];
+      if (ended.length)
+      {
+        broadcast(client.room, ended);
+      }
     }
   });
 });
