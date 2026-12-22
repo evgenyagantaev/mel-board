@@ -1,8 +1,5 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const { createSnapshotHub, DEFAULT_ROOM, MAX_IMAGE_BYTES } = require('../lib/snapshots');
 
 // 1x1 PNG
@@ -13,8 +10,7 @@ const TINY_PNG = Buffer.from(
 
 function tempHub()
 {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mel-snap-'));
-  return createSnapshotHub({ dataDir: dir });
+  return createSnapshotHub();
 }
 
 test('putSnapshot increments version and stores image bytes', () =>

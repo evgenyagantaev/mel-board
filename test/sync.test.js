@@ -33,9 +33,8 @@ function waitFor(predicate, timeoutMs)
 async function startServer()
 {
   const port = 3900 + Math.floor(Math.random() * 200);
-  const dataDir = path.join(require('node:os').tmpdir(), 'mel-sync-' + port + '-' + process.pid);
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(port), MEL_DATA_DIR: dataDir },
+    env: { ...process.env, PORT: String(port) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   await new Promise((resolve, reject) =>
