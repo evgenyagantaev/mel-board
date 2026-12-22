@@ -732,6 +732,7 @@ test('rapid undo stack removes strokes one by one over WS', async () =>
         type: 'stroke',
         stroke: {
           id: 'u-' + i,
+          seq: i + 1,
           color: '#f5f5f0',
           width: 4.6,
           type: 'chalk',
@@ -750,6 +751,92 @@ test('rapid undo stack removes strokes one by one over WS', async () =>
       const histories = mirror.messages.filter((msg) => msg.type === 'history');
       return histories.some((msg) => msg.strokes.length === 0);
     }, 4000);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
+test('undo is LIFO by draw seq even when commits arrive out of order', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'undolifo1';
+    const editor = await openClient(port, room, 'editor-lifo', false);
+    const mirror = await openClient(port, room, 'mirror-lifo', true);
+
+    // Draw order A → B → C, but commit arrival C → A → B (retry / race).
+    const payloads = [
+      { id: 'stroke-c', seq: 3 },
+      { id: 'stroke-a', seq: 1 },
+      { id: 'stroke-b', seq: 2 }
+    ];
+    for (const item of payloads)
+    {
+      editor.ws.send(JSON.stringify({
+        type: 'stroke',
+        stroke: {
+          id: item.id,
+          seq: item.seq,
+          color: '#f5f5f0',
+          width: 4.6,
+          type: 'chalk',
+          points: [{ x: item.seq, y: 0 }, { x: item.seq + 3, y: 2 }]
+        }
+      }));
+    }
+    await waitFor(() => mirror.messages.filter((msg) => msg.type === 'stroke').length >= 3, 4000);
+
+    const expectedRemoval = ['stroke-c', 'stroke-b', 'stroke-a'];
+    for (const id of expectedRemoval)
+    {
+      const before = mirror.messages.length;
+      editor.ws.send(JSON.stringify({ type: 'undo' }));
+      await waitFor(() =>
+      {
+        const histories = mirror.messages.slice(before).filter((msg) => msg.type === 'history');
+        if (!histories.length)
+        {
+          return false;
+        }
+        const latest = histories[histories.length - 1];
+        return !latest.strokes.some((stroke) => stroke.id === id);
+      }, 4000);
+    }
+
+    await waitFor(() =>
+    {
+      const histories = mirror.messages.filter((msg) => msg.type === 'history');
+      return histories.some((msg) => msg.strokes.length === 0);
+    }, 2000);
 
     editor.ws.close();
     mirror.ws.close();

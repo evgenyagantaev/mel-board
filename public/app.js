@@ -51,6 +51,7 @@
   let wsFailCount = 0;
   let awaitingSnapshot = false;
   let localRedo = [];
+  let drawSeq = 0;
   const pendingAcks = new Map();
   const outboundQueue = [];
   const ACK_RETRY_MS = 900;
@@ -253,13 +254,72 @@
     // real handwriting curves to 1–2 points on the mirror while the tablet
     // kept the dense local stroke — the exact "ошмётки" failure mode.
     const points = Array.isArray(stroke.points) ? stroke.points.slice(0, 2500) : [];
-    return {
+    const wire = {
       id: stroke.id,
       color: stroke.color,
       width: stroke.width,
       type: 'chalk',
       points
     };
+    if (typeof stroke.seq === 'number' && Number.isFinite(stroke.seq))
+    {
+      wire.seq = stroke.seq;
+    }
+    return wire;
+  }
+
+  function strokeSeq(stroke, fallbackIndex)
+  {
+    if (stroke && typeof stroke.seq === 'number' && Number.isFinite(stroke.seq))
+    {
+      return stroke.seq;
+    }
+    return typeof fallbackIndex === 'number' ? fallbackIndex : 0;
+  }
+
+  function compareStrokeSeq(a, b)
+  {
+    const aSeq = strokeSeq(a, 0);
+    const bSeq = strokeSeq(b, 0);
+    if (aSeq !== bSeq)
+    {
+      return aSeq - bSeq;
+    }
+    return String(a && a.id || '').localeCompare(String(b && b.id || ''));
+  }
+
+  function sortStrokesBySeq(strokes)
+  {
+    strokes.sort(compareStrokeSeq);
+    return strokes;
+  }
+
+  function indexOfLatestStroke(strokes)
+  {
+    if (!strokes.length)
+    {
+      return -1;
+    }
+    let bestIdx = strokes.length - 1;
+    let bestSeq = -Infinity;
+    for (let i = 0; i < strokes.length; i++)
+    {
+      const seq = strokeSeq(strokes[i], i);
+      if (seq > bestSeq || (seq === bestSeq && i >= bestIdx))
+      {
+        bestSeq = seq;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function rememberDrawSeq(stroke)
+  {
+    if (stroke && typeof stroke.seq === 'number' && stroke.seq > drawSeq)
+    {
+      drawSeq = stroke.seq;
+    }
   }
 
   function flushOutbound()
@@ -402,7 +462,16 @@
     const incoming = Array.isArray(message.strokes) ? message.strokes : [];
     const serverIds = new Set(incoming.map((stroke) => stroke.id));
     const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id));
-    state.strokes = incoming.concat(unsynced);
+    for (const stroke of incoming)
+    {
+      rememberDrawSeq(stroke);
+    }
+    for (const stroke of unsynced)
+    {
+      rememberDrawSeq(stroke);
+    }
+    // Merge then sort by client draw seq so array order never drives Undo.
+    state.strokes = sortStrokesBySeq(incoming.concat(unsynced));
     state.liveRemote = new Map();
     for (const stroke of message.live || [])
     {
@@ -444,9 +513,11 @@
     if (message.type === 'stroke')
     {
       state.liveRemote.delete(message.stroke.id);
+      rememberDrawSeq(message.stroke);
       if (!state.strokes.some((stroke) => stroke.id === message.stroke.id))
       {
         state.strokes.push(message.stroke);
+        sortStrokesBySeq(state.strokes);
       }
       const pending = pendingAcks.get(message.stroke.id);
       if (pending)
@@ -454,8 +525,8 @@
         clearAckTimer(pending);
         pendingAcks.delete(message.stroke.id);
       }
-      state.canUndo = message.canUndo !== false;
-      state.canRedo = false;
+      state.canUndo = message.canUndo !== false || state.strokes.length > 0;
+      state.canRedo = localRedo.length > 0;
       syncHistoryButtons();
       requestRender();
       return;
@@ -531,7 +602,11 @@
       const incoming = Array.isArray(message.strokes) ? message.strokes : [];
       const serverIds = new Set(incoming.map((stroke) => stroke.id));
       const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id) && pendingAcks.has(stroke.id));
-      state.strokes = incoming.concat(unsynced);
+      for (const stroke of incoming)
+      {
+        rememberDrawSeq(stroke);
+      }
+      state.strokes = sortStrokesBySeq(incoming.concat(unsynced));
       state.liveRemote.clear();
       for (const [id, entry] of [...pendingAcks])
       {
@@ -791,26 +866,29 @@
     {
       cancelDraw();
     }
-    const last = state.strokes[state.strokes.length - 1];
-    if (!last)
+    // Strict LIFO by client draw seq — never by array tail (snapshot merges and
+    // out-of-order commits can scramble array order).
+    const idx = indexOfLatestStroke(state.strokes);
+    if (idx < 0)
     {
       state.canUndo = false;
       syncHistoryButtons();
       send({ type: 'undo' });
       return;
     }
-    state.strokes.pop();
+    const [last] = state.strokes.splice(idx, 1);
     localRedo.push(last);
     const pending = pendingAcks.get(last.id);
     if (pending)
     {
       clearAckTimer(pending);
       pendingAcks.delete(last.id);
-      // Stroke may or may not have landed; erase is idempotent if absent.
+      // Stroke may or may not have landed; erase by exact id is idempotent.
       send({ type: 'erase', ids: [last.id] });
     }
     else
     {
+      // Server undo also removes highest-seq stroke, matching local LIFO.
       send({ type: 'undo' });
     }
     state.canUndo = state.strokes.length > 0;
@@ -828,7 +906,9 @@
     const stroke = localRedo.pop();
     if (stroke)
     {
+      rememberDrawSeq(stroke);
       state.strokes.push(stroke);
+      sortStrokesBySeq(state.strokes);
       state.canUndo = true;
       state.canRedo = localRedo.length > 0;
       syncHistoryButtons();
@@ -882,8 +962,10 @@
   function beginDraw(event)
   {
     const point = worldFromEvent(event);
+    drawSeq += 1;
     state.current = {
       id: makeId(),
+      seq: drawSeq,
       color: state.color,
       width: state.width,
       type: 'chalk',

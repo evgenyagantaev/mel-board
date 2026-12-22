@@ -209,6 +209,103 @@ test('undo removes the last local stroke even before server ack', async () =>
   }
 });
 
+test('undo follows draw seq LIFO after scrambled stroke array order', async () =>
+{
+  const port = 4123;
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  let browser;
+  try
+  {
+    await waitForHealth(port, 4000);
+    browser = await puppeteer.launch({
+      executablePath: '/usr/bin/google-chrome',
+      headless: 'new',
+      args: ['--no-sandbox', '--disable-gpu', '--window-size=1280,800']
+    });
+
+    const editor = await browser.newPage();
+    await editor.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await editor.goto('http://127.0.0.1:' + port + '/?room=undolifo2', { waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+
+    const strokes = [];
+    const draws = [
+      [200, 220, 320, 280],
+      [360, 240, 480, 300],
+      [520, 210, 640, 290]
+    ];
+    for (let i = 0; i < draws.length; i++)
+    {
+      const [x0, y0, x1, y1] = draws[i];
+      await editor.mouse.move(x0, y0);
+      await editor.mouse.down();
+      await editor.mouse.move(x1, y1, { steps: 8 });
+      await editor.mouse.up();
+      await editor.waitForFunction(
+        (count) => window.MelBoard.getState().strokes.length === count,
+        { timeout: 3000 },
+        i + 1
+      );
+      const ids = await editor.evaluate(() => window.MelBoard.getState().strokes.map((stroke) => ({
+        id: stroke.id,
+        seq: stroke.seq
+      })));
+      strokes.push(ids[ids.length - 1]);
+    }
+
+    assert.equal(strokes.length, 3);
+    assert.ok(strokes[0].seq < strokes[1].seq && strokes[1].seq < strokes[2].seq);
+
+    // Simulate snapshot/retry reordering while leaving seq values intact.
+    const orderBefore = await editor.evaluate(() =>
+    {
+      const live = window.MelBoard.getState().strokes;
+      if (live.length === 3)
+      {
+        const copy = live.slice();
+        live.splice(0, live.length, copy[2], copy[0], copy[1]);
+      }
+      return live.map((stroke) => stroke.id);
+    });
+    assert.equal(orderBefore.length, 3);
+    assert.notDeepEqual(orderBefore, strokes.map((stroke) => stroke.id));
+
+    await editor.click('#undoBtn');
+    await editor.waitForFunction((id) =>
+    {
+      const ids = window.MelBoard.getState().strokes.map((stroke) => stroke.id);
+      return ids.length === 2 && !ids.includes(id);
+    }, { timeout: 3000 }, strokes[2].id);
+
+    await editor.click('#undoBtn');
+    await editor.waitForFunction((id) =>
+    {
+      const ids = window.MelBoard.getState().strokes.map((stroke) => stroke.id);
+      return ids.length === 1 && !ids.includes(id);
+    }, { timeout: 3000 }, strokes[1].id);
+
+    await editor.click('#undoBtn');
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 0, { timeout: 3000 });
+
+    const mirror = await browser.newPage();
+    await mirror.goto('http://127.0.0.1:' + port + '/?room=undolifo2&view=1', { waitUntil: 'domcontentloaded' });
+    await mirror.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+    await mirror.waitForFunction(() => window.MelBoard.getState().strokes.length === 0, { timeout: 5000 });
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});
+
 test('bare root URL joins shared main room for editor and mirror', async () =>
 {
   const port = 4121;

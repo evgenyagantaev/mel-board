@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const {
   sanitizeStroke,
   createRoomHub,
+  compareStrokeOrder,
+  insertStrokeOrdered,
   MAX_POINTS,
   MAX_ROOM_POINTS
 } = require('../lib/rooms');
@@ -144,4 +146,57 @@ test('room enforces total point budget across strokes', () =>
   const overflow = makeStroke('overflow', fat.points.length);
   const blocked = hub.handle(room, { id: 'editor', role: 'editor' }, { type: 'stroke', stroke: overflow });
   assert.ok(blocked.some((event) => event.type === 'stroke-nack' && event.reason === 'limit'));
+});
+
+test('sanitizeStroke preserves finite client draw seq', () =>
+{
+  const clean = sanitizeStroke(makeStroke('seq-1', 3, { seq: 42.9 }));
+  assert.equal(clean.seq, 42);
+  const dropped = sanitizeStroke(makeStroke('seq-2', 3, { seq: -1 }));
+  assert.equal(dropped.seq, undefined);
+});
+
+test('out-of-order commits sort by seq and undo is strict LIFO', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const room = hub.join('lifo1', editor);
+
+  // Arrive as C, A, B — opposite of draw order A(1), B(2), C(3).
+  hub.handle(room, editor, {
+    type: 'stroke',
+    stroke: makeStroke('c', 4, { seq: 3 })
+  });
+  hub.handle(room, editor, {
+    type: 'stroke',
+    stroke: makeStroke('a', 4, { seq: 1 })
+  });
+  hub.handle(room, editor, {
+    type: 'stroke',
+    stroke: makeStroke('b', 4, { seq: 2 })
+  });
+
+  assert.deepEqual(room.strokes.map((stroke) => stroke.id), ['a', 'b', 'c']);
+  assert.deepEqual(room.strokes.map((stroke) => stroke.seq), [1, 2, 3]);
+
+  const undoC = hub.handle(room, editor, { type: 'undo' });
+  assert.equal(room.strokes.map((stroke) => stroke.id).join(','), 'a,b');
+  assert.ok(undoC.some((event) => event.type === 'history' && event.strokes.every((stroke) => stroke.id !== 'c')));
+
+  const undoB = hub.handle(room, editor, { type: 'undo' });
+  assert.equal(room.strokes.map((stroke) => stroke.id).join(','), 'a');
+  assert.ok(undoB.some((event) => event.type === 'history'));
+
+  hub.handle(room, editor, { type: 'undo' });
+  assert.equal(room.strokes.length, 0);
+});
+
+test('insertStrokeOrdered keeps stable draw order under reshuffles', () =>
+{
+  const strokes = [];
+  insertStrokeOrdered(strokes, makeStroke('b', 2, { seq: 2 }));
+  insertStrokeOrdered(strokes, makeStroke('c', 2, { seq: 3 }));
+  insertStrokeOrdered(strokes, makeStroke('a', 2, { seq: 1 }));
+  assert.deepEqual(strokes.map((stroke) => stroke.id), ['a', 'b', 'c']);
+  assert.ok(compareStrokeOrder(strokes[0], strokes[1]) < 0);
 });
