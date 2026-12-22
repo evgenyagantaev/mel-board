@@ -33,7 +33,7 @@ function waitFor(predicate, timeoutMs)
 async function startServer()
 {
   const port = 3900 + Math.floor(Math.random() * 200);
-  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'mel-server.js')], {
     env: { ...process.env, PORT: String(port) },
     stdio: ['ignore', 'pipe', 'pipe']
   });

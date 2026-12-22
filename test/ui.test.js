@@ -27,7 +27,7 @@ async function waitForHealth(port, timeoutMs)
 
 async function startServer(port)
 {
-  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'mel-server.js')], {
     env: { ...process.env, PORT: String(port) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
