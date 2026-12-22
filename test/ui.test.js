@@ -154,6 +154,61 @@ test('chalkboard draws, pinches, guards artifacts, undoes, exports, and mirrors'
   }
 });
 
+test('undo removes the last local stroke even before server ack', async () =>
+{
+  const port = 4122;
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  let browser;
+  try
+  {
+    await waitForHealth(port, 4000);
+    browser = await puppeteer.launch({
+      executablePath: '/usr/bin/google-chrome',
+      headless: 'new',
+      args: ['--no-sandbox', '--disable-gpu', '--window-size=1280,800']
+    });
+
+    const editor = await browser.newPage();
+    await editor.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await editor.goto('http://127.0.0.1:' + port + '/?room=undoui1', { waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+
+    await editor.mouse.move(220, 240);
+    await editor.mouse.down();
+    await editor.mouse.move(360, 300, { steps: 10 });
+    await editor.mouse.up();
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    await editor.mouse.move(400, 260);
+    await editor.mouse.down();
+    await editor.mouse.move(520, 320, { steps: 8 });
+    await editor.mouse.up();
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 2, { timeout: 3000 });
+
+    await editor.click('#undoBtn');
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+    await editor.click('#undoBtn');
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 0, { timeout: 3000 });
+
+    const mirror = await browser.newPage();
+    await mirror.goto('http://127.0.0.1:' + port + '/?room=undoui1&view=1', { waitUntil: 'domcontentloaded' });
+    await mirror.waitForFunction(() => window.MelBoard && window.MelBoard.getState().connected, { timeout: 5000 });
+    await mirror.waitForFunction(() => window.MelBoard.getState().strokes.length === 0, { timeout: 5000 });
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});
+
 test('bare root URL joins shared main room for editor and mirror', async () =>
 {
   const port = 4121;

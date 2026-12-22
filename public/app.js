@@ -46,16 +46,22 @@
   let liveTimer = 0;
   let viewTimer = 0;
   let toastTimer = 0;
+  let snapshotTimer = 0;
   let dpr = 1;
+  let wsFailCount = 0;
+  let awaitingSnapshot = false;
+  let localRedo = [];
   const pendingAcks = new Map();
   const outboundQueue = [];
   const ACK_RETRY_MS = 900;
   const ACK_MAX_ATTEMPTS = 8;
+  const SNAPSHOT_TIMEOUT_MS = 2000;
   const syncDebug = {
     lastCommitPoints: [],
     lastWirePoints: [],
     droppedCancel: 0,
-    pointerCancels: 0
+    pointerCancels: 0,
+    transport: null
   };
 
   const ui = {
@@ -367,6 +373,30 @@
     scheduleAckRetry(stroke.id);
   }
 
+  function markSynced()
+  {
+    awaitingSnapshot = false;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = 0;
+    state.connected = true;
+    setStatus('на связи', true);
+    flushOutbound();
+    for (const [id, entry] of pendingAcks)
+    {
+      send({ type: 'stroke', stroke: entry.wire });
+      scheduleAckRetry(id);
+    }
+  }
+
+  function markDisconnected()
+  {
+    awaitingSnapshot = false;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = 0;
+    state.connected = false;
+    setStatus('нет связи', false);
+  }
+
   function applySnapshot(message)
   {
     const incoming = Array.isArray(message.strokes) ? message.strokes : [];
@@ -376,10 +406,13 @@
     state.liveRemote = new Map();
     for (const stroke of message.live || [])
     {
-      state.liveRemote.set(stroke.id, stroke);
+      if (!serverIds.has(stroke.id))
+      {
+        state.liveRemote.set(stroke.id, stroke);
+      }
     }
-    state.canUndo = !!message.canUndo;
-    state.canRedo = !!message.canRedo;
+    state.canUndo = state.strokes.length > 0 || !!message.canUndo;
+    state.canRedo = localRedo.length > 0 || !!message.canRedo;
     if (message.viewport)
     {
       state.presenterView = message.viewport;
@@ -388,6 +421,7 @@
         applyPresenterView();
       }
     }
+    markSynced();
     syncHistoryButtons();
     requestRender();
     for (const stroke of unsynced)
@@ -494,17 +528,27 @@
     }
     if (message.type === 'history')
     {
-      state.strokes = message.strokes || [];
+      const incoming = Array.isArray(message.strokes) ? message.strokes : [];
+      const serverIds = new Set(incoming.map((stroke) => stroke.id));
+      const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id) && pendingAcks.has(stroke.id));
+      state.strokes = incoming.concat(unsynced);
       state.liveRemote.clear();
-      for (const entry of pendingAcks.values())
+      for (const [id, entry] of [...pendingAcks])
       {
-        clearAckTimer(entry);
+        if (serverIds.has(id) || !unsynced.some((stroke) => stroke.id === id))
+        {
+          clearAckTimer(entry);
+          pendingAcks.delete(id);
+        }
       }
-      pendingAcks.clear();
-      state.canUndo = !!message.canUndo;
-      state.canRedo = !!message.canRedo;
+      state.canUndo = state.strokes.length > 0 || !!message.canUndo;
+      state.canRedo = localRedo.length > 0 || !!message.canRedo;
       syncHistoryButtons();
       requestRender();
+      for (const stroke of unsynced)
+      {
+        queueStrokeCommit(stroke);
+      }
       return;
     }
     if (message.type === 'viewport' && message.viewport)
@@ -552,26 +596,78 @@
     }, 40);
   }
 
+  function armSnapshotWatch(onTimeout)
+  {
+    awaitingSnapshot = true;
+    clearTimeout(snapshotTimer);
+    setStatus('подключение…', false);
+    snapshotTimer = setTimeout(() =>
+    {
+      if (!awaitingSnapshot)
+      {
+        return;
+      }
+      awaitingSnapshot = false;
+      onTimeout();
+    }, SNAPSHOT_TIMEOUT_MS);
+  }
+
   function connectWs()
   {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(proto + '//' + location.host + '/ws');
+    let ws;
+    try
+    {
+      ws = new WebSocket(proto + '//' + location.host + '/ws');
+    }
+    catch (_err)
+    {
+      wsFailCount += 1;
+      connectSse();
+      return;
+    }
     socket = ws;
+    syncDebug.transport = 'ws';
+    armSnapshotWatch(() =>
+    {
+      wsFailCount += 1;
+      try
+      {
+        ws.close();
+      }
+      catch (_err)
+      {
+      }
+      if (socket === ws)
+      {
+        socket = null;
+      }
+      if (!eventSource)
+      {
+        connectSse();
+      }
+    });
     ws.addEventListener('open', () =>
     {
-      state.connected = true;
-      setStatus('на связи', true);
-      ws.send(JSON.stringify({
-        type: 'hello',
-        room: state.room,
-        client: state.clientId,
-        view: viewMode
-      }));
-      flushOutbound();
-      for (const [id, entry] of pendingAcks)
+      try
       {
-        send({ type: 'stroke', stroke: entry.wire });
-        scheduleAckRetry(id);
+        ws.send(JSON.stringify({
+          type: 'hello',
+          room: state.room,
+          client: state.clientId,
+          view: viewMode
+        }));
+      }
+      catch (_err)
+      {
+        wsFailCount += 1;
+        try
+        {
+          ws.close();
+        }
+        catch (_closeErr)
+        {
+        }
       }
       scheduleViewportSend();
     });
@@ -590,13 +686,20 @@
       if (socket === ws)
       {
         socket = null;
-        state.connected = false;
-        setStatus('нет связи', false);
-        scheduleReconnect();
+        if (awaitingSnapshot)
+        {
+          wsFailCount += 1;
+        }
+        markDisconnected();
+        if (!eventSource)
+        {
+          scheduleReconnect();
+        }
       }
     });
     ws.addEventListener('error', () =>
     {
+      wsFailCount += 1;
       try
       {
         ws.close();
@@ -609,18 +712,37 @@
 
   function connectSse()
   {
+    if (eventSource)
+    {
+      return;
+    }
     const url = '/api/stream?room=' + encodeURIComponent(state.room)
       + '&client=' + encodeURIComponent(state.clientId)
       + (viewMode ? '&view=1' : '');
     const source = new EventSource(url);
     eventSource = source;
+    syncDebug.transport = 'sse';
+    armSnapshotWatch(() =>
+    {
+      try
+      {
+        source.close();
+      }
+      catch (_err)
+      {
+      }
+      if (eventSource === source)
+      {
+        eventSource = null;
+        markDisconnected();
+        scheduleReconnect();
+      }
+    });
     source.onmessage = (event) =>
     {
       try
       {
         applyRemote(JSON.parse(event.data));
-        state.connected = true;
-        setStatus('на связи', true);
       }
       catch (_err)
       {
@@ -632,8 +754,7 @@
       if (eventSource === source)
       {
         eventSource = null;
-        state.connected = false;
-        setStatus('нет связи', false);
+        markDisconnected();
         scheduleReconnect();
       }
     };
@@ -642,7 +763,7 @@
   function scheduleReconnect()
   {
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connect, 900);
+    reconnectTimer = setTimeout(connect, 700);
   }
 
   function connect()
@@ -651,26 +772,92 @@
     {
       return;
     }
-    if (window.WebSocket)
+    // After repeated WS failures (common behind some reverse proxies), prefer SSE.
+    if (!window.WebSocket || wsFailCount >= 1)
     {
-      connectWs();
-      setTimeout(() =>
-      {
-        if (!state.connected && !eventSource)
-        {
-          if (socket)
-          {
-            socket.close();
-            socket = null;
-          }
-          connectSse();
-        }
-      }, 1200);
+      connectSse();
+      return;
+    }
+    connectWs();
+  }
+
+  function performUndo()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    if (state.current)
+    {
+      cancelDraw();
+    }
+    const last = state.strokes[state.strokes.length - 1];
+    if (!last)
+    {
+      state.canUndo = false;
+      syncHistoryButtons();
+      send({ type: 'undo' });
+      return;
+    }
+    state.strokes.pop();
+    localRedo.push(last);
+    const pending = pendingAcks.get(last.id);
+    if (pending)
+    {
+      clearAckTimer(pending);
+      pendingAcks.delete(last.id);
+      // Stroke may or may not have landed; erase is idempotent if absent.
+      send({ type: 'erase', ids: [last.id] });
     }
     else
     {
-      connectSse();
+      send({ type: 'undo' });
     }
+    state.canUndo = state.strokes.length > 0;
+    state.canRedo = true;
+    syncHistoryButtons();
+    requestRender();
+  }
+
+  function performRedo()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    const stroke = localRedo.pop();
+    if (stroke)
+    {
+      state.strokes.push(stroke);
+      state.canUndo = true;
+      state.canRedo = localRedo.length > 0;
+      syncHistoryButtons();
+      queueStrokeCommit(stroke);
+      requestRender();
+      return;
+    }
+    send({ type: 'redo' });
+  }
+
+  function performClear()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    for (const entry of pendingAcks.values())
+    {
+      clearAckTimer(entry);
+    }
+    pendingAcks.clear();
+    localRedo = [];
+    state.strokes = [];
+    state.liveRemote.clear();
+    state.canUndo = false;
+    state.canRedo = false;
+    syncHistoryButtons();
+    requestRender();
+    send({ type: 'clear' });
   }
 
   function syncHistoryButtons()
@@ -776,6 +963,7 @@
     state.current = null;
     drawSession = null;
     state.strokes.push(stroke);
+    localRedo = [];
     state.canUndo = true;
     state.canRedo = false;
     syncHistoryButtons();
@@ -1403,8 +1591,16 @@
       requestRender();
     });
 
-    ui.undoBtn.addEventListener('click', () => send({ type: 'undo' }));
-    ui.redoBtn.addEventListener('click', () => send({ type: 'redo' }));
+    ui.undoBtn.addEventListener('click', (event) =>
+    {
+      event.preventDefault();
+      performUndo();
+    });
+    ui.redoBtn.addEventListener('click', (event) =>
+    {
+      event.preventDefault();
+      performRedo();
+    });
     document.getElementById('clearBtn').addEventListener('click', () =>
     {
       ui.confirmClear.classList.remove('hidden');
@@ -1416,12 +1612,7 @@
     document.getElementById('confirmClearYes').addEventListener('click', () =>
     {
       ui.confirmClear.classList.add('hidden');
-      for (const entry of pendingAcks.values())
-      {
-        clearAckTimer(entry);
-      }
-      pendingAcks.clear();
-      send({ type: 'clear' });
+      performClear();
     });
 
     document.getElementById('copyBtn').addEventListener('click', () =>
@@ -1500,12 +1691,19 @@
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z')
       {
         event.preventDefault();
-        send({ type: event.shiftKey ? 'redo' : 'undo' });
+        if (event.shiftKey)
+        {
+          performRedo();
+        }
+        else
+        {
+          performUndo();
+        }
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y')
       {
         event.preventDefault();
-        send({ type: 'redo' });
+        performRedo();
       }
     });
     window.addEventListener('keyup', (event) =>

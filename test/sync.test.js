@@ -568,3 +568,194 @@ test('default main room syncs between two clients without custom room ids', asyn
     child.kill('SIGTERM');
   }
 });
+
+test('SSE fallback syncs strokes and undo between two HTTP clients', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await waitFor(() => true, 10);
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'ssefall1';
+    const editorId = 'sse-editor';
+    const mirrorId = 'sse-mirror';
+    const mirrorMsgs = [];
+
+    const editorStream = await fetch('http://127.0.0.1:' + port + '/api/stream?room=' + room + '&client=' + editorId);
+    assert.equal(editorStream.ok, true);
+    const mirrorStream = await fetch(
+      'http://127.0.0.1:' + port + '/api/stream?room=' + room + '&clientId=' + mirrorId + '&view=1'
+    );
+    assert.equal(mirrorStream.ok, true);
+
+    const mirrorReader = mirrorStream.body.getReader();
+    const mirrorDecoder = new TextDecoder();
+    let mirrorBuf = '';
+    const mirrorPump = (async () =>
+    {
+      while (true)
+      {
+        const { done, value } = await mirrorReader.read();
+        if (done)
+        {
+          break;
+        }
+        mirrorBuf += mirrorDecoder.decode(value, { stream: true });
+        const chunks = mirrorBuf.split('\n\n');
+        mirrorBuf = chunks.pop() || '';
+        for (const chunk of chunks)
+        {
+          const line = chunk.split('\n').find((row) => row.startsWith('data: '));
+          if (!line)
+          {
+            continue;
+          }
+          try
+          {
+            mirrorMsgs.push(JSON.parse(line.slice(6)));
+          }
+          catch (_err)
+          {
+          }
+        }
+      }
+    })();
+
+    await waitFor(() => mirrorMsgs.some((msg) => msg.type === 'snapshot'), 3000);
+
+    async function post(client, message)
+    {
+      const res = await fetch('http://127.0.0.1:' + port + '/api/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room, client, message })
+      });
+      assert.equal(res.ok, true);
+    }
+
+    const stroke = {
+      id: 'sse-stroke-1',
+      color: '#66d9ff',
+      width: 4.6,
+      type: 'chalk',
+      points: [{ x: 1, y: 2 }, { x: 8, y: 9 }, { x: 14, y: 3 }]
+    };
+    await post(editorId, { type: 'stroke', stroke });
+    await waitFor(() => mirrorMsgs.some((msg) => msg.type === 'stroke' && msg.stroke.id === 'sse-stroke-1'), 3000);
+
+    await post(editorId, { type: 'undo' });
+    await waitFor(() => mirrorMsgs.some((msg) => msg.type === 'history' && Array.isArray(msg.strokes) && msg.strokes.length === 0), 3000);
+
+    try
+    {
+      await mirrorReader.cancel();
+    }
+    catch (_err)
+    {
+    }
+    if (editorStream.body)
+    {
+      try
+      {
+        await editorStream.body.cancel();
+      }
+      catch (_err)
+      {
+      }
+    }
+    await Promise.race([mirrorPump.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 50))]);
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
+test('rapid undo stack removes strokes one by one over WS', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await waitFor(() => true, 10);
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'undofast1';
+    const editor = await openClient(port, room, 'editor-undo', false);
+    const mirror = await openClient(port, room, 'mirror-undo', true);
+
+    for (let i = 0; i < 5; i++)
+    {
+      editor.ws.send(JSON.stringify({
+        type: 'stroke',
+        stroke: {
+          id: 'u-' + i,
+          color: '#f5f5f0',
+          width: 4.6,
+          type: 'chalk',
+          points: [{ x: i, y: i }, { x: i + 4, y: i + 2 }]
+        }
+      }));
+    }
+    await waitFor(() => mirror.messages.filter((msg) => msg.type === 'stroke').length >= 5, 4000);
+
+    for (let i = 0; i < 5; i++)
+    {
+      editor.ws.send(JSON.stringify({ type: 'undo' }));
+    }
+    await waitFor(() =>
+    {
+      const histories = mirror.messages.filter((msg) => msg.type === 'history');
+      return histories.some((msg) => msg.strokes.length === 0);
+    }, 4000);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});

@@ -100,11 +100,27 @@ function isDurableMessage(message)
     || message.type === 'cancel-live';
 }
 
+const httpRate = new Map();
+
+function allowHttpClient(clientId)
+{
+  const now = Date.now();
+  let entry = httpRate.get(clientId);
+  if (!entry || now - entry.at > 1000)
+  {
+    entry = { at: now, count: 0 };
+    httpRate.set(clientId, entry);
+  }
+  entry.count += 1;
+  return entry.count <= 120;
+}
+
 app.get('/api/stream', (req, res) =>
 {
   const roomId = String(req.query.room || '');
   const role = req.query.view === '1' ? 'viewer' : 'editor';
-  const clientId = String(req.query.client || '').slice(0, 64);
+  // Accept both `client` and `clientId` (diagnostics / older probes).
+  const clientId = String(req.query.client || req.query.clientId || '').slice(0, 64);
   if (!isRoomId(roomId) || !clientId)
   {
     res.status(400).json({ error: 'bad_request' });
@@ -122,7 +138,8 @@ app.get('/api/stream', (req, res) =>
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive'
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no'
   });
   res.write('\n');
   sendSse(client, hub.snapshot(room));
@@ -151,12 +168,17 @@ app.get('/api/stream', (req, res) =>
 app.post('/api/message', (req, res) =>
 {
   const roomId = String(req.body && req.body.room || '');
-  const clientId = String(req.body && req.body.client || '').slice(0, 64);
+  const clientId = String(req.body && (req.body.client || req.body.clientId) || '').slice(0, 64);
   const message = req.body && req.body.message;
   const entry = sseClients.get(clientId);
   if (!isRoomId(roomId) || !entry || entry.room.id !== roomId)
   {
     res.status(400).json({ error: 'bad_request' });
+    return;
+  }
+  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live')))
+  {
+    res.status(429).json({ error: 'rate_limited' });
     return;
   }
   const events = hub.handle(entry.room, entry.client, message);
