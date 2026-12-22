@@ -52,11 +52,18 @@
   let awaitingSnapshot = false;
   let localRedo = [];
   let drawSeq = 0;
+  let lastRev = 0;
+  let resyncInFlight = false;
+  let resyncTimer = 0;
+  let liveReconcileTimer = 0;
+  let outboundFlushTimer = 0;
+  let httpChain = Promise.resolve();
   const pendingAcks = new Map();
   const outboundQueue = [];
-  const ACK_RETRY_MS = 900;
-  const ACK_MAX_ATTEMPTS = 8;
+  const ACK_RETRY_MS = 700;
+  const ACK_MAX_ATTEMPTS = 40;
   const SNAPSHOT_TIMEOUT_MS = 2000;
+  const LIVE_END_GRACE_MS = 1200;
   const syncDebug = {
     lastCommitPoints: [],
     lastWirePoints: [],
@@ -335,6 +342,60 @@
     }
   }
 
+  function scheduleOutboundFlush()
+  {
+    if (outboundFlushTimer)
+    {
+      return;
+    }
+    outboundFlushTimer = setTimeout(() =>
+    {
+      outboundFlushTimer = 0;
+      if (state.connected)
+      {
+        flushOutbound();
+      }
+    }, 400);
+  }
+
+  function postHttpMessage(message)
+  {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 8000) : 0;
+    return fetch('/api/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        room: state.room,
+        client: state.clientId,
+        message
+      }),
+      signal: controller ? controller.signal : undefined
+    }).then((res) =>
+    {
+      if (!res.ok)
+      {
+        outboundQueue.push(message);
+        scheduleOutboundFlush();
+        throw new Error('http_' + res.status);
+      }
+    }).catch((err) =>
+    {
+      if (!(err && String(err.message || '').indexOf('http_') === 0))
+      {
+        outboundQueue.push(message);
+        scheduleOutboundFlush();
+      }
+      throw err;
+    }).finally(() =>
+    {
+      if (timer)
+      {
+        clearTimeout(timer);
+      }
+    });
+  }
+
   function dispatchSend(message)
   {
     if (socket && socket.readyState === 1)
@@ -347,38 +408,89 @@
       catch (_err)
       {
         outboundQueue.push(message);
+        scheduleOutboundFlush();
         return false;
       }
     }
     if (eventSource)
     {
-      fetch('/api/message', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          room: state.room,
-          client: state.clientId,
-          message
-        })
-      }).then((res) =>
-      {
-        if (!res.ok)
-        {
-          outboundQueue.push(message);
-        }
-      }).catch(() =>
-      {
-        outboundQueue.push(message);
-      });
+      // Serialize POSTs so live cannot race ahead of / behind its stroke commit.
+      httpChain = httpChain.then(() => postHttpMessage(message), () => postHttpMessage(message));
       return true;
     }
     outboundQueue.push(message);
+    scheduleOutboundFlush();
     return false;
   }
 
   function send(message)
   {
     dispatchSend(message);
+  }
+
+  function requestResync()
+  {
+    if (resyncInFlight)
+    {
+      return;
+    }
+    resyncInFlight = true;
+    send({ type: 'resync' });
+    clearTimeout(resyncTimer);
+    resyncTimer = setTimeout(() =>
+    {
+      resyncInFlight = false;
+      resyncTimer = 0;
+    }, 1500);
+  }
+
+  function noteRev(message)
+  {
+    if (!message || typeof message.rev !== 'number' || !Number.isFinite(message.rev))
+    {
+      return;
+    }
+    if (lastRev > 0 && message.rev > lastRev + 1)
+    {
+      requestResync();
+    }
+    if (message.rev > lastRev)
+    {
+      lastRev = message.rev;
+    }
+  }
+
+  function scheduleLiveReconcile()
+  {
+    clearTimeout(liveReconcileTimer);
+    liveReconcileTimer = setTimeout(() =>
+    {
+      liveReconcileTimer = 0;
+      const now = Date.now();
+      let needsResync = false;
+      for (const [id, stroke] of state.liveRemote)
+      {
+        if (state.strokes.some((item) => item.id === id))
+        {
+          state.liveRemote.delete(id);
+          continue;
+        }
+        if (stroke && stroke._endedAt && now - stroke._endedAt >= LIVE_END_GRACE_MS)
+        {
+          needsResync = true;
+        }
+        else if (stroke && stroke._seenAt && now - stroke._seenAt >= 3500)
+        {
+          // Live preview never followed by a commit — ask the server.
+          needsResync = true;
+        }
+      }
+      if (needsResync)
+      {
+        requestResync();
+      }
+      requestRender();
+    }, LIVE_END_GRACE_MS);
   }
 
   function clearAckTimer(entry)
@@ -398,6 +510,9 @@
       return;
     }
     clearAckTimer(entry);
+    const delay = entry.attempts >= ACK_MAX_ATTEMPTS
+      ? Math.min(5000, ACK_RETRY_MS * 4)
+      : ACK_RETRY_MS;
     entry.timer = setTimeout(() =>
     {
       const current = pendingAcks.get(id);
@@ -405,15 +520,17 @@
       {
         return;
       }
-      current.attempts += 1;
-      if (current.attempts > ACK_MAX_ATTEMPTS)
+      // Keep retrying while the stroke is still on the local board. Giving up
+      // left mirrors missing ink that the phone still showed.
+      if (!state.strokes.some((stroke) => stroke && stroke.id === id))
       {
         pendingAcks.delete(id);
         return;
       }
+      current.attempts += 1;
       send({ type: 'stroke', stroke: current.wire });
       scheduleAckRetry(id);
-    }, ACK_RETRY_MS);
+    }, delay);
   }
 
   function queueStrokeCommit(stroke)
@@ -459,6 +576,11 @@
 
   function applySnapshot(message)
   {
+    resyncInFlight = false;
+    if (typeof message.rev === 'number' && Number.isFinite(message.rev))
+    {
+      lastRev = Math.max(lastRev, message.rev);
+    }
     const incoming = Array.isArray(message.strokes) ? message.strokes : [];
     const serverIds = new Set(incoming.map((stroke) => stroke.id));
     const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id));
@@ -477,6 +599,7 @@
     {
       if (!serverIds.has(stroke.id))
       {
+        stroke._seenAt = Date.now();
         state.liveRemote.set(stroke.id, stroke);
       }
     }
@@ -510,14 +633,30 @@
       applySnapshot(message);
       return;
     }
+    if (message.type !== 'stroke-ack' && message.type !== 'stroke-nack')
+    {
+      noteRev(message);
+    }
     if (message.type === 'stroke')
     {
       state.liveRemote.delete(message.stroke.id);
       rememberDrawSeq(message.stroke);
-      if (!state.strokes.some((stroke) => stroke.id === message.stroke.id))
+      const existingIdx = state.strokes.findIndex((stroke) => stroke.id === message.stroke.id);
+      if (existingIdx < 0)
       {
         state.strokes.push(message.stroke);
         sortStrokesBySeq(state.strokes);
+      }
+      else
+      {
+        // Prefer the longer durable path if a retry/resync replaces a stub.
+        const existing = state.strokes[existingIdx];
+        const incomingPoints = message.stroke.points ? message.stroke.points.length : 0;
+        const existingPoints = existing.points ? existing.points.length : 0;
+        if (incomingPoints >= existingPoints)
+        {
+          state.strokes[existingIdx] = message.stroke;
+        }
       }
       const pending = pendingAcks.get(message.stroke.id);
       if (pending)
@@ -575,7 +714,21 @@
       // Never let a stale/partial live overlay replace an already-committed stroke.
       if (state.strokes.some((stroke) => stroke.id === message.stroke.id))
       {
+        state.liveRemote.delete(message.stroke.id);
         return;
+      }
+      const prev = state.liveRemote.get(message.stroke.id);
+      const incomingPoints = message.stroke.points ? message.stroke.points.length : 0;
+      const prevPoints = prev && prev.points ? prev.points.length : 0;
+      // Ignore out-of-order older live chunks after a denser preview arrived.
+      if (prev && incomingPoints < prevPoints)
+      {
+        return;
+      }
+      message.stroke._seenAt = Date.now();
+      if (prev && prev._endedAt)
+      {
+        message.stroke._endedAt = prev._endedAt;
       }
       state.liveRemote.set(message.stroke.id, message.stroke);
       requestRender();
@@ -583,7 +736,33 @@
     }
     if (message.type === 'live-end')
     {
-      state.liveRemote.delete(message.id);
+      if (state.strokes.some((stroke) => stroke.id === message.id))
+      {
+        state.liveRemote.delete(message.id);
+        requestRender();
+        return;
+      }
+      // Explicit cancel drops the preview. Commit-path live-end must NOT wipe
+      // ink before the durable stroke event — otherwise a lost stroke leaves a
+      // permanent hole (or a truncated tick if only an early live arrived).
+      if (message.cancel)
+      {
+        state.liveRemote.delete(message.id);
+        requestRender();
+        return;
+      }
+      const live = state.liveRemote.get(message.id);
+      if (live)
+      {
+        live._endedAt = Date.now();
+        scheduleLiveReconcile();
+      }
+      else
+      {
+        // live-end without preview and without stroke → likely missed the commit.
+        scheduleLiveReconcile();
+        requestResync();
+      }
       requestRender();
       return;
     }
@@ -599,6 +778,10 @@
     }
     if (message.type === 'history')
     {
+      if (typeof message.rev === 'number' && message.rev >= lastRev)
+      {
+        lastRev = message.rev;
+      }
       const incoming = Array.isArray(message.strokes) ? message.strokes : [];
       const serverIds = new Set(incoming.map((stroke) => stroke.id));
       const unsynced = state.strokes.filter((stroke) => stroke && stroke.id && !serverIds.has(stroke.id) && pendingAcks.has(stroke.id));

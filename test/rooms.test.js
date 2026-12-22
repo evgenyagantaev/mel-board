@@ -200,3 +200,59 @@ test('insertStrokeOrdered keeps stable draw order under reshuffles', () =>
   assert.deepEqual(strokes.map((stroke) => stroke.id), ['a', 'b', 'c']);
   assert.ok(compareStrokeOrder(strokes[0], strokes[1]) < 0);
 });
+
+test('duplicate stroke commits rebroadcast the durable stroke to mirrors', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const room = hub.join('dup1', editor);
+  const stroke = makeStroke('ink-1', 12, { seq: 1 });
+  const first = hub.handle(room, editor, { type: 'stroke', stroke });
+  assert.ok(first.some((event) => event.type === 'stroke' && event.stroke.id === 'ink-1'));
+  assert.ok(first.some((event) => event.type === 'stroke-ack' && event.id === 'ink-1'));
+
+  const retry = hub.handle(room, editor, { type: 'stroke', stroke });
+  assert.ok(
+    retry.some((event) => event.type === 'stroke' && event.stroke.id === 'ink-1' && event.except === 'editor'),
+    'retry must rebroadcast stroke so mirrors that missed the first event recover'
+  );
+  assert.ok(retry.some((event) => event.type === 'stroke-ack' && event.only === 'editor'));
+  assert.equal(retry.filter((event) => event.type === 'stroke').length, 1);
+});
+
+test('stroke is emitted before live-end and late live cannot revive after commit', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const room = hub.join('order1', editor);
+  const partial = makeStroke('ink-2', 2, { seq: 1 });
+  hub.handle(room, editor, { type: 'live', stroke: partial });
+  assert.equal(room.live.has('ink-2'), true);
+
+  const full = makeStroke('ink-2', 20, { seq: 1 });
+  const events = hub.handle(room, editor, { type: 'stroke', stroke: full });
+  const types = events.map((event) => event.type);
+  assert.ok(types.indexOf('stroke') < types.indexOf('live-end'));
+  assert.equal(room.live.has('ink-2'), false);
+  assert.equal(room.strokes[0].points.length, 20);
+
+  const lateLive = hub.handle(room, editor, { type: 'live', stroke: partial });
+  assert.equal(lateLive.length, 0);
+  assert.equal(room.live.has('ink-2'), false);
+});
+
+test('resync returns a full snapshot to viewers', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const viewer = { id: 'viewer', role: 'viewer', kind: 'ws' };
+  const room = hub.join('resync1', editor);
+  hub.join('resync1', viewer);
+  hub.handle(room, editor, { type: 'stroke', stroke: makeStroke('a', 4, { seq: 1 }) });
+  const events = hub.handle(room, viewer, { type: 'resync' });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'snapshot');
+  assert.equal(events[0].only, 'viewer');
+  assert.equal(events[0].strokes.length, 1);
+  assert.ok(events[0].rev >= 1);
+});

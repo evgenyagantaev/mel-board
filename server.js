@@ -85,7 +85,8 @@ function isPriorityMessage(message)
     || message.type === 'undo'
     || message.type === 'redo'
     || message.type === 'clear'
-    || message.type === 'cancel-live';
+    || message.type === 'cancel-live'
+    || message.type === 'resync';
 }
 
 function isDurableMessage(message)
@@ -97,7 +98,8 @@ function isDurableMessage(message)
   // Never silently drop commits or hello — lost strokes disappear after reload.
   return message.type === 'hello'
     || message.type === 'stroke'
-    || message.type === 'cancel-live';
+    || message.type === 'cancel-live'
+    || message.type === 'resync';
 }
 
 const httpRate = new Map();
@@ -176,7 +178,7 @@ app.post('/api/message', (req, res) =>
     res.status(400).json({ error: 'bad_request' });
     return;
   }
-  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live')))
+  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live' || message.type === 'resync')))
   {
     res.status(429).json({ error: 'rate_limited' });
     return;

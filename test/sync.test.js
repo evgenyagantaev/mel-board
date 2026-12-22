@@ -761,6 +761,249 @@ test('rapid undo stack removes strokes one by one over WS', async () =>
   }
 });
 
+test('stroke commit retry rebroadcasts to a mirror that missed the first event', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'retrycast1';
+    const editor = await openClient(port, room, 'editor-retry', false);
+    const mirror = await openClient(port, room, 'mirror-retry', true);
+
+    const stroke = {
+      id: 'missed-1',
+      seq: 1,
+      color: '#f5f5f0',
+      width: 4.6,
+      type: 'chalk',
+      points: [{ x: 1, y: 1 }, { x: 8, y: 4 }, { x: 14, y: 2 }, { x: 20, y: 9 }]
+    };
+    editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+    await waitFor(() => mirror.messages.some((msg) => msg.type === 'stroke' && msg.stroke.id === 'missed-1'), 3000);
+
+    // Simulate a mirror that never got the first broadcast: clear local view, then
+    // rely on the editor's idempotent retry to rebroadcast the durable stroke.
+    mirror.messages.length = 0;
+    editor.ws.send(JSON.stringify({ type: 'stroke', stroke }));
+    await waitFor(() => mirror.messages.some((msg) => msg.type === 'stroke' && msg.stroke.id === 'missed-1' && msg.stroke.points.length === 4), 3000);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
+test('resync fills a mirror that only saw a truncated live preview', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'livetrunc1';
+    const editor = await openClient(port, room, 'editor-trunc', false);
+    const mirror = await openClient(port, room, 'mirror-trunc', true);
+
+    const id = 'paren-1';
+    editor.ws.send(JSON.stringify({
+      type: 'live',
+      stroke: {
+        id,
+        seq: 1,
+        color: '#f5f5f0',
+        width: 4.6,
+        type: 'chalk',
+        points: [{ x: 0, y: 0 }, { x: 1, y: 1 }]
+      }
+    }));
+    await waitFor(() => mirror.messages.some((msg) => msg.type === 'live' && msg.stroke.id === id), 3000);
+
+    const fullPoints = [];
+    for (let i = 0; i < 30; i++)
+    {
+      fullPoints.push({ x: i, y: Math.sin(i / 4) * 8 });
+    }
+    editor.ws.send(JSON.stringify({
+      type: 'stroke',
+      stroke: {
+        id,
+        seq: 1,
+        color: '#f5f5f0',
+        width: 4.6,
+        type: 'chalk',
+        points: fullPoints
+      }
+    }));
+    await waitFor(() => mirror.messages.some((msg) => msg.type === 'stroke' && msg.stroke.id === id), 3000);
+
+    // Drop the durable stroke event on the mirror (as if the frame was lost) and
+    // keep only the truncated live — then resync must restore the full path.
+    // Mutate in place: reassigning mirror.messages would detach the WS push target.
+    for (let i = mirror.messages.length - 1; i >= 0; i--)
+    {
+      const msg = mirror.messages[i];
+      if (msg.type === 'stroke' && msg.stroke && msg.stroke.id === id)
+      {
+        mirror.messages.splice(i, 1);
+      }
+    }
+    const before = mirror.messages.length;
+    mirror.ws.send(JSON.stringify({ type: 'resync' }));
+    await waitFor(() =>
+    {
+      const snaps = mirror.messages.slice(before).filter((msg) => msg.type === 'snapshot');
+      return snaps.some((msg) => msg.strokes.some((stroke) => stroke.id === id && stroke.points.length === 30));
+    }, 3000);
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
+test('rapid consecutive strokes all reach the mirror over WS', async () =>
+{
+  const port = 3900 + Math.floor(Math.random() * 200);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try
+  {
+    await new Promise((resolve, reject) =>
+    {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 4000);
+      child.stdout.on('data', (chunk) =>
+      {
+        if (String(chunk).includes('listening'))
+        {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('exit', (code) =>
+      {
+        clearTimeout(timer);
+        reject(new Error('server exited ' + code));
+      });
+    });
+
+    const room = 'rapid1';
+    const editor = await openClient(port, room, 'editor-rapid', false);
+    const mirror = await openClient(port, room, 'mirror-rapid', true);
+
+    const ids = [];
+    for (let i = 0; i < 12; i++)
+    {
+      const id = 'r-' + i;
+      ids.push(id);
+      editor.ws.send(JSON.stringify({
+        type: 'live',
+        stroke: {
+          id,
+          seq: i + 1,
+          color: '#f5f5f0',
+          width: 4.6,
+          type: 'chalk',
+          points: [{ x: i, y: 0 }, { x: i + 1, y: 1 }]
+        }
+      }));
+      editor.ws.send(JSON.stringify({
+        type: 'stroke',
+        stroke: {
+          id,
+          seq: i + 1,
+          color: '#f5f5f0',
+          width: 4.6,
+          type: 'chalk',
+          points: [{ x: i, y: 0 }, { x: i + 2, y: 3 }, { x: i + 4, y: 1 }, { x: i + 6, y: 5 }]
+        }
+      }));
+    }
+
+    await waitFor(() =>
+    {
+      const got = new Set(
+        mirror.messages
+          .filter((msg) => msg.type === 'stroke')
+          .map((msg) => msg.stroke.id)
+      );
+      return ids.every((id) => got.has(id));
+    }, 5000);
+
+    const byId = new Map();
+    for (const msg of mirror.messages)
+    {
+      if (msg.type === 'stroke')
+      {
+        byId.set(msg.stroke.id, msg.stroke.points.length);
+      }
+    }
+    for (const id of ids)
+    {
+      assert.equal(byId.get(id), 4);
+    }
+
+    editor.ws.close();
+    mirror.ws.close();
+  }
+  finally
+  {
+    child.kill('SIGTERM');
+  }
+});
+
 test('undo is LIFO by draw seq even when commits arrive out of order', async () =>
 {
   const port = 3900 + Math.floor(Math.random() * 200);
