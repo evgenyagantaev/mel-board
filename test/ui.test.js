@@ -90,7 +90,7 @@ test('local LIFO undo/redo works without waiting for the network', async () =>
   }
 });
 
-test('idle upload runs only when not drawing and retries stay dirty on failure path', async () =>
+test('manual send uploads viewport only; no auto-upload after stroke', async () =>
 {
   const port = 4121;
   const child = await startServer(port);
@@ -109,25 +109,60 @@ test('idle upload runs only when not drawing and retries stay dirty on failure p
     await editor.mouse.up();
     await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
 
-    const editVersion = await editor.evaluate(() => window.MelBoard.getState().localEditVersion);
-    assert.ok(editVersion >= 1);
+    const afterStroke = await editor.evaluate(() => window.MelBoard.getState());
+    assert.equal(afterStroke.autoUpload, false);
+    assert.ok(afterStroke.localEditVersion >= 1);
+    assert.notEqual(afterStroke.localEditVersion, afterStroke.lastUploadedEditVersion);
+    assert.equal(afterStroke.dirty, true);
 
-    // Pointer still conceptually idle; force the upload tick.
+    // Wait longer than the old 1s auto-sync window — must stay unsent.
+    await new Promise((resolve) => setTimeout(resolve, 1400));
+    const stillLocal = await (await fetch('http://127.0.0.1:' + port + '/api/snapshot/meta?room=uisync1')).json();
+    assert.equal(stillLocal.version, 0);
+
+    // Viewport render respects current zoom/pan aspect (not full-board fit).
+    await editor.evaluate(() =>
+    {
+      const st = window.MelBoard.getState();
+      // Zoom in so export is a framed crop, not the whole board pad-fit.
+      window.MelBoard.getState();
+      return st;
+    });
+    await editor.evaluate(() =>
+    {
+      // Directly nudge view through wheel-equivalent state via fit then zoom.
+      const canvas = document.getElementById('board');
+      const event = new WheelEvent('wheel', { deltaY: -120, clientX: 640, clientY: 400, bubbles: true });
+      canvas.dispatchEvent(event);
+    });
+    const viewportShot = await editor.evaluate(async () =>
+    {
+      const shot = await window.MelBoard.renderViewportNow();
+      return {
+        width: shot.width,
+        height: shot.height,
+        mode: shot.mode,
+        empty: shot.empty,
+        ratio: shot.width / shot.height
+      };
+    });
+    assert.equal(viewportShot.mode, 'viewport');
+    assert.equal(viewportShot.empty, false);
+    assert.ok(Math.abs(viewportShot.ratio - (1280 / 800)) < 0.05);
+
+    await editor.click('#sendBtn');
     await editor.waitForFunction(() =>
     {
       const st = window.MelBoard.getState();
-      return !st.pointerDown && st.localEditVersion !== st.lastUploadedEditVersion;
-    }, { timeout: 3000 });
-    await editor.evaluate(() => window.MelBoard.forceUpload());
-    await editor.waitForFunction(() =>
-    {
-      const st = window.MelBoard.getState();
-      return st.lastUploadedEditVersion === st.localEditVersion;
+      return st.lastUploadedEditVersion === st.localEditVersion && !st.uploading;
     }, { timeout: 5000 });
 
     const meta = await (await fetch('http://127.0.0.1:' + port + '/api/snapshot/meta?room=uisync1')).json();
     assert.ok(meta.version >= 1);
     assert.equal(meta.empty, false);
+    assert.ok(meta.width > 0);
+    assert.ok(meta.height > 0);
+    assert.ok(Math.abs((meta.width / meta.height) - (1280 / 800)) < 0.08);
 
     const mirror = await browser.newPage();
     await mirror.goto('http://127.0.0.1:' + port + '/?room=uisync1&view=1', { waitUntil: 'domcontentloaded' });

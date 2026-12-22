@@ -105,6 +105,50 @@ body.viewer #board
   font-weight: 700;
 }
 
+.send-btn
+{
+  position: relative;
+  min-width: 7.5rem;
+  background: #3a4f2f;
+  border-color: rgba(255, 224, 102, 0.7);
+  color: #fff8d6;
+  font-weight: 700;
+  box-shadow: 0 0 0 1px rgba(255, 224, 102, 0.2);
+}
+
+.send-btn:disabled
+{
+  opacity: 0.75;
+}
+
+.send-btn.sending
+{
+  background: #2a3328;
+}
+
+.send-btn.sent
+{
+  background: #2f5a38;
+  border-color: rgba(140, 220, 150, 0.55);
+}
+
+.send-dot
+{
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffe066;
+  box-shadow: 0 0 0 2px rgba(20, 25, 22, 0.85);
+}
+
+.send-dot.hidden
+{
+  display: none !important;
+}
+
 .tool.active, .swatch.active
 {
   outline: 2px solid var(--accent);

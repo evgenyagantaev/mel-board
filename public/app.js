@@ -5,7 +5,6 @@
   const WIDTHS = [2.4, 4.6, 8.2];
   const BOARD = '#141916';
   const DEFAULT_ROOM = 'main';
-  const SYNC_IDLE_MS = 1000;
   const META_POLL_MS = 1000;
   const MAX_EXPORT_EDGE = 2400;
   const STORAGE_KEY = 'mel-v2';
@@ -34,7 +33,8 @@
     remoteImage: null,
     remoteMeta: null,
     pointerDown: false,
-    uploading: false
+    uploading: false,
+    lastSentViewKey: ''
   };
 
   let undoStack = [];
@@ -42,7 +42,7 @@
   let dpr = 1;
   let renderQueued = false;
   let toastTimer = 0;
-  let syncTimer = 0;
+  let sendFeedbackTimer = 0;
   let pollTimer = 0;
   let eventSource = null;
   let drawSession = null;
@@ -68,7 +68,10 @@
     handBtn: document.getElementById('handBtn'),
     gridBtn: document.getElementById('gridBtn'),
     undoBtn: document.getElementById('undoBtn'),
-    redoBtn: document.getElementById('redoBtn')
+    redoBtn: document.getElementById('redoBtn'),
+    sendBtn: document.getElementById('sendBtn'),
+    sendBtnLabel: document.getElementById('sendBtnLabel'),
+    sendDirtyDot: document.getElementById('sendDirtyDot')
   };
 
   function makeId()
@@ -122,11 +125,47 @@
     ui.redoBtn.disabled = redoStack.length === 0;
   }
 
+  function viewKey()
+  {
+    return [
+      Math.round(state.scale * 1000) / 1000,
+      Math.round(state.panX),
+      Math.round(state.panY),
+      state.grid ? 1 : 0
+    ].join('|');
+  }
+
+  function isDirty()
+  {
+    return state.localEditVersion !== state.lastUploadedEditVersion
+      || viewKey() !== state.lastSentViewKey;
+  }
+
+  function updateSendButton()
+  {
+    if (!ui.sendBtn || viewMode)
+    {
+      return;
+    }
+    if (!state.uploading && !ui.sendBtn.classList.contains('sent'))
+    {
+      ui.sendBtnLabel.textContent = 'Отправить';
+    }
+    ui.sendDirtyDot.classList.toggle('hidden', !isDirty() || state.uploading);
+  }
+
   function markLocalEdit()
   {
     state.localEditVersion += 1;
     persistLocal();
     syncHistoryButtons();
+    updateSendButton();
+  }
+
+  function markViewChanged()
+  {
+    persistLocal();
+    updateSendButton();
   }
 
   function storageKey()
@@ -144,6 +183,7 @@
         redoStack,
         localEditVersion: state.localEditVersion,
         lastUploadedEditVersion: state.lastUploadedEditVersion,
+        lastSentViewKey: state.lastSentViewKey,
         scale: state.scale,
         panX: state.panX,
         panY: state.panY,
@@ -185,6 +225,10 @@
       if (typeof data.lastUploadedEditVersion === 'number')
       {
         state.lastUploadedEditVersion = data.lastUploadedEditVersion;
+      }
+      if (typeof data.lastSentViewKey === 'string')
+      {
+        state.lastSentViewKey = data.lastSentViewKey;
       }
       if (typeof data.scale === 'number')
       {
@@ -336,26 +380,57 @@
     };
   }
 
-  function renderSnapshotBlob()
+  function paintWorld(target)
+  {
+    if (state.remoteImage)
+    {
+      const img = state.remoteImage;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w > 0 && h > 0)
+      {
+        target.drawImage(img, -w / 2, -h / 2, w, h);
+      }
+    }
+    if (state.grid)
+    {
+      const spacing = 32;
+      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
+      const startX = Math.floor(tl.x / spacing) * spacing;
+      const startY = Math.floor(tl.y / spacing) * spacing;
+      target.fillStyle = 'rgba(245, 245, 240, 0.12)';
+      for (let x = startX; x <= br.x; x += spacing)
+      {
+        for (let y = startY; y <= br.y; y += spacing)
+        {
+          target.fillRect(x, y, 1.2 / state.scale, 1.2 / state.scale);
+        }
+      }
+    }
+    for (const stroke of state.strokes)
+    {
+      drawStroke(target, stroke);
+    }
+    if (state.current)
+    {
+      drawStroke(target, state.current);
+    }
+  }
+
+  // Full-board export for Copy / PNG download (fits content).
+  function renderBoardExportBlob()
   {
     const bounds = compositeBounds();
     const pad = 48;
-    let minX;
-    let minY;
-    let maxX;
-    let maxY;
-    if (bounds)
+    if (!bounds)
     {
-      minX = bounds.minX - pad;
-      minY = bounds.minY - pad;
-      maxX = bounds.maxX + pad;
-      maxY = bounds.maxY + pad;
+      return Promise.resolve({ empty: true, blob: null, width: 0, height: 0, mode: 'board' });
     }
-    else
-    {
-      return { empty: true, blob: null, width: 0, height: 0 };
-    }
-
+    const minX = bounds.minX - pad;
+    const minY = bounds.minY - pad;
+    const maxX = bounds.maxX + pad;
+    const maxY = bounds.maxY + pad;
     let worldW = Math.max(1, maxX - minX);
     let worldH = Math.max(1, maxY - minY);
     let scale = 2;
@@ -370,20 +445,7 @@
     outCtx.fillStyle = BOARD;
     outCtx.fillRect(0, 0, out.width, out.height);
     outCtx.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
-    if (state.remoteImage)
-    {
-      const img = state.remoteImage;
-      const w = img.naturalWidth || img.width || 0;
-      const h = img.naturalHeight || img.height || 0;
-      if (w > 0 && h > 0)
-      {
-        outCtx.drawImage(img, -w / 2, -h / 2, w, h);
-      }
-    }
-    for (const stroke of state.strokes)
-    {
-      drawStroke(outCtx, stroke);
-    }
+    paintWorld(outCtx);
     return new Promise((resolve) =>
     {
       out.toBlob((blob) =>
@@ -392,41 +454,84 @@
           empty: false,
           blob,
           width: out.width,
-          height: out.height
+          height: out.height,
+          mode: 'board'
         });
       }, 'image/png');
     });
   }
 
-  async function uploadSnapshotIfNeeded()
+  // WYSIWYG: exactly the current on-screen viewport (zoom + pan).
+  function renderViewportBlob()
   {
-    if (viewMode || state.pointerDown || state.uploading)
+    const viewW = Math.max(1, window.innerWidth);
+    const viewH = Math.max(1, window.innerHeight);
+    const longEdge = Math.max(viewW, viewH);
+    const pixelScale = Math.min(
+      MAX_EXPORT_EDGE / longEdge,
+      Math.max(2, Math.min(3, window.devicePixelRatio || 1))
+    );
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(viewW * pixelScale));
+    out.height = Math.max(1, Math.round(viewH * pixelScale));
+    const outCtx = out.getContext('2d');
+    outCtx.setTransform(pixelScale, 0, 0, pixelScale, 0, 0);
+    outCtx.fillStyle = BOARD;
+    outCtx.fillRect(0, 0, viewW, viewH);
+    outCtx.save();
+    outCtx.translate(state.panX, state.panY);
+    outCtx.scale(state.scale, state.scale);
+    paintWorld(outCtx);
+    outCtx.restore();
+    const boardEmpty = state.strokes.length === 0 && !state.remoteImage && !state.current;
+    return new Promise((resolve) =>
     {
-      return;
-    }
-    if (state.localEditVersion === state.lastUploadedEditVersion)
+      out.toBlob((blob) =>
+      {
+        resolve({
+          empty: boardEmpty,
+          blob,
+          width: out.width,
+          height: out.height,
+          mode: 'viewport',
+          viewKey: viewKey()
+        });
+      }, 'image/png');
+    });
+  }
+
+  async function sendViewportSnapshot()
+  {
+    if (viewMode || state.uploading)
     {
-      return;
+      return { ok: false, reason: 'busy' };
     }
     const editVersion = state.localEditVersion;
-    const hasLocal = state.strokes.length > 0 || !!state.remoteImage;
+    const sentView = viewKey();
     state.uploading = true;
+    ui.sendBtn.disabled = true;
+    ui.sendBtn.classList.add('sending');
+    ui.sendBtn.classList.remove('sent');
+    ui.sendBtnLabel.textContent = 'Отправка…';
+    updateSendButton();
     try
     {
+      const boardEmpty = state.strokes.length === 0 && !state.remoteImage;
       let body = new Uint8Array(0);
       let width = 0;
       let height = 0;
-      let empty = !hasLocal;
-      if (hasLocal)
+      let empty = boardEmpty;
+      if (!boardEmpty)
       {
-        const shot = await renderSnapshotBlob();
-        empty = !!shot.empty || !shot.blob;
-        if (!empty)
+        const shot = await renderViewportBlob();
+        if (!shot.blob)
         {
-          body = await shot.blob.arrayBuffer();
-          width = shot.width;
-          height = shot.height;
+          throw new Error('render_failed');
         }
+        body = await shot.blob.arrayBuffer();
+        width = shot.width;
+        height = shot.height;
+        empty = false;
       }
       const res = await fetch('/api/snapshot?room=' + encodeURIComponent(state.room), {
         method: 'PUT',
@@ -444,34 +549,40 @@
         throw new Error('upload_' + res.status);
       }
       const data = await res.json();
-      if (state.localEditVersion === editVersion)
-      {
-        state.lastUploadedEditVersion = editVersion;
-      }
+      state.lastUploadedEditVersion = editVersion;
+      state.lastSentViewKey = sentView;
       if (data && typeof data.version === 'number')
       {
         state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, data.version);
       }
       persistLocal();
       setStatus('на связи', true);
+      ui.sendBtn.classList.remove('sending');
+      ui.sendBtn.classList.add('sent');
+      ui.sendBtnLabel.textContent = 'Отправлено';
+      clearTimeout(sendFeedbackTimer);
+      sendFeedbackTimer = setTimeout(() =>
+      {
+        ui.sendBtn.classList.remove('sent');
+        ui.sendBtnLabel.textContent = 'Отправить';
+        updateSendButton();
+      }, 1600);
+      return { ok: true, version: data && data.version, empty, width, height };
     }
     catch (_err)
     {
       setStatus('нет связи', false);
+      ui.sendBtn.classList.remove('sending');
+      ui.sendBtnLabel.textContent = 'Отправить';
+      showToast('Не удалось отправить');
+      return { ok: false, reason: 'network' };
     }
     finally
     {
       state.uploading = false;
+      ui.sendBtn.disabled = false;
+      updateSendButton();
     }
-  }
-
-  function startSyncLoop()
-  {
-    clearInterval(syncTimer);
-    syncTimer = setInterval(() =>
-    {
-      uploadSnapshotIfNeeded();
-    }, SYNC_IDLE_MS);
   }
 
   async function applyRemoteMeta(meta, force)
@@ -826,7 +937,7 @@
     state.scale = 1;
     state.panX = window.innerWidth / 2;
     state.panY = window.innerHeight / 2;
-    persistLocal();
+    markViewChanged();
     requestRender();
   }
 
@@ -842,13 +953,13 @@
     state.scale = fitted.scale;
     state.panX = fitted.panX;
     state.panY = fitted.panY;
-    persistLocal();
+    markViewChanged();
     requestRender();
   }
 
   async function exportPng(download)
   {
-    const shot = await renderSnapshotBlob();
+    const shot = await renderBoardExportBlob();
     if (shot.empty || !shot.blob)
     {
       showToast('Доска пуста');
@@ -918,7 +1029,7 @@
   {
     panSession = null;
     document.body.classList.remove('panning');
-    persistLocal();
+    markViewChanged();
   }
 
   function startPinch()
@@ -1064,7 +1175,7 @@
     {
       gesture = null;
       pinchSession = null;
-      persistLocal();
+      markViewChanged();
     }
     if (gesture === 'pan' && (!panSession || pointers.size === 0))
     {
@@ -1118,7 +1229,7 @@
     state.scale = next.scale;
     state.panX = next.panX;
     state.panY = next.panY;
-    persistLocal();
+    markViewChanged();
     requestRender();
   }
 
@@ -1148,7 +1259,7 @@
     {
       state.grid = !state.grid;
       ui.gridBtn.classList.toggle('active', state.grid);
-      persistLocal();
+      markViewChanged();
       requestRender();
     });
     ui.undoBtn.addEventListener('click', performUndo);
@@ -1159,6 +1270,10 @@
     {
       ui.confirmClear.classList.add('hidden');
       performClear();
+    });
+    ui.sendBtn.addEventListener('click', () =>
+    {
+      sendViewportSnapshot();
     });
     document.getElementById('copyBtn').addEventListener('click', () => exportPng(false));
     document.getElementById('pngBtn').addEventListener('click', () => exportPng(true));
@@ -1248,18 +1363,25 @@
         localEditVersion: state.localEditVersion,
         lastUploadedEditVersion: state.lastUploadedEditVersion,
         lastSeenRemoteVersion: state.lastSeenRemoteVersion,
+        lastSentViewKey: state.lastSentViewKey,
+        dirty: isDirty(),
         pointerDown: state.pointerDown,
         uploading: state.uploading,
         hasRemoteImage: !!state.remoteImage,
         undoCount: undoStack.length,
         redoCount: redoStack.length,
-        clientId: state.clientId
+        clientId: state.clientId,
+        autoUpload: false
       };
     },
-    async forceUpload()
+    async sendNow()
     {
-      await uploadSnapshotIfNeeded();
-      return window.MelBoard.getState();
+      const result = await sendViewportSnapshot();
+      return Object.assign({ result }, window.MelBoard.getState());
+    },
+    async renderViewportNow()
+    {
+      return renderViewportBlob();
     },
     async pollNow()
     {
@@ -1274,10 +1396,10 @@
   bindCanvas();
   resize();
   syncHistoryButtons();
+  updateSendButton();
   connectSse();
   pollMeta();
   clearInterval(pollTimer);
   pollTimer = setInterval(pollMeta, META_POLL_MS);
-  startSyncLoop();
   setStatus('подключение…', false);
 })();
