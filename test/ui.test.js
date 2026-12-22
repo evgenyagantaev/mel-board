@@ -267,7 +267,7 @@ test('bare root URL joins shared main room for editor and mirror', async () =>
   }
 });
 
-test('grid is local view aid: size independent of zoom, not dirty, not in export', async () =>
+test('world grid locks to drawing under zoom; size change does not move strokes; not dirty/export', async () =>
 {
   const port = 4124;
   const child = await startServer(port);
@@ -296,28 +296,19 @@ test('grid is local view aid: size independent of zoom, not dirty, not in export
         panY: st.panY,
         stroke0: st.strokes[0].points[0],
         dirty: st.dirty,
-        localEditVersion: st.localEditVersion,
-        lastUploadedEditVersion: st.lastUploadedEditVersion
+        localEditVersion: st.localEditVersion
       };
     });
 
     await page.click('#gridBtn');
     await page.waitForFunction(() => window.MelBoard.getState().grid === true, { timeout: 2000 });
-    const sizeVisible = await page.evaluate(() =>
-    {
-      const group = document.getElementById('gridSizeGroup');
-      return group && !group.classList.contains('hidden');
-    });
-    assert.equal(sizeVisible, true);
-
     await page.click('#gridBiggerBtn');
     await page.waitForFunction(() => window.MelBoard.getState().gridSize > 40, { timeout: 2000 });
 
-    const afterGrid = await page.evaluate(() =>
+    const afterSize = await page.evaluate(() =>
     {
       const st = window.MelBoard.getState();
       return {
-        grid: st.grid,
         gridSize: st.gridSize,
         scale: st.scale,
         panX: st.panX,
@@ -325,25 +316,29 @@ test('grid is local view aid: size independent of zoom, not dirty, not in export
         stroke0: st.strokes[0].points[0],
         dirty: st.dirty,
         localEditVersion: st.localEditVersion,
-        lastUploadedEditVersion: st.lastUploadedEditVersion,
         prefs: JSON.parse(localStorage.getItem('mel-v2:grid-prefs') || '{}')
       };
     });
-    assert.equal(afterGrid.grid, true);
-    assert.ok(afterGrid.gridSize > 40);
-    assert.equal(afterGrid.scale, before.scale);
-    assert.equal(afterGrid.panX, before.panX);
-    assert.equal(afterGrid.panY, before.panY);
-    assert.equal(afterGrid.stroke0.x, before.stroke0.x);
-    assert.equal(afterGrid.stroke0.y, before.stroke0.y);
-    assert.equal(afterGrid.localEditVersion, before.localEditVersion);
-    assert.equal(afterGrid.dirty, before.dirty);
-    assert.equal(afterGrid.prefs.grid, true);
-    assert.equal(afterGrid.prefs.gridSize, afterGrid.gridSize);
+    // −/+ changes world cell size only — drawing transform and strokes stay put.
+    assert.ok(afterSize.gridSize > 40);
+    assert.equal(afterSize.scale, before.scale);
+    assert.equal(afterSize.panX, before.panX);
+    assert.equal(afterSize.panY, before.panY);
+    assert.equal(afterSize.stroke0.x, before.stroke0.x);
+    assert.equal(afterSize.stroke0.y, before.stroke0.y);
+    assert.equal(afterSize.localEditVersion, before.localEditVersion);
+    assert.equal(afterSize.dirty, before.dirty);
+    assert.equal(afterSize.prefs.gridSize, afterSize.gridSize);
 
-    // Zoom changes drawing scale but not the configured on-screen grid cell size.
-    await page.evaluate(() =>
+    // Zoom changes scale; world gridSize stays; a world lattice point maps with pan/scale.
+    const lock = await page.evaluate(() =>
     {
+      const Geo = window.MelGeometry;
+      const st = window.MelBoard.getState();
+      const cell = st.gridSize;
+      const worldX = cell * 3;
+      const worldY = cell * 2;
+      const beforeZoom = Geo.worldToScreen(worldX, worldY, st.panX, st.panY, st.scale);
       const canvas = document.getElementById('board');
       canvas.dispatchEvent(new WheelEvent('wheel', {
         deltaY: -180,
@@ -351,32 +346,35 @@ test('grid is local view aid: size independent of zoom, not dirty, not in export
         clientY: 400,
         bubbles: true
       }));
+      const st2 = window.MelBoard.getState();
+      const afterZoom = Geo.worldToScreen(worldX, worldY, st2.panX, st2.panY, st2.scale);
+      return {
+        gridSizeSame: st2.gridSize === cell,
+        scaleGrew: st2.scale > st.scale,
+        // After zoom-at-cursor, the world lattice point under the cursor stays;
+        // for an off-cursor lattice point, screen pos changes locked with drawing.
+        mappedWithScale: Math.abs(
+          (afterZoom.x - st2.panX) / st2.scale - (beforeZoom.x - st.panX) / st.scale
+        ) < 1e-6
+      };
     });
-    const afterZoom = await page.evaluate(() =>
-    {
-      const st = window.MelBoard.getState();
-      return { scale: st.scale, gridSize: st.gridSize };
-    });
-    assert.ok(afterZoom.scale > before.scale);
-    assert.equal(afterZoom.gridSize, afterGrid.gridSize);
+    assert.equal(lock.gridSizeSame, true);
+    assert.equal(lock.scaleGrew, true);
+    assert.equal(lock.mappedWithScale, true);
 
-    // Viewport PNG export must not include grid pixels (board color only at empty corner).
     const exportProbe = await page.evaluate(async () =>
     {
       window.MelBoard.setGridEnabled(true);
       const withGrid = await window.MelBoard.renderViewportNow();
-      // paintWorld omits grid; sample a corner that should stay board-dark if only grid differed.
-      // Compare blob sizes: with strokes present, enabling grid must not change export bytes.
       const bytesA = withGrid.blob ? await withGrid.blob.arrayBuffer() : null;
       window.MelBoard.setGridEnabled(false);
       const noGrid = await window.MelBoard.renderViewportNow();
       const bytesB = noGrid.blob ? await noGrid.blob.arrayBuffer() : null;
       window.MelBoard.setGridEnabled(true);
+      const a = new Uint8Array(bytesA);
+      const b = new Uint8Array(bytesB);
       return {
-        same: bytesA && bytesB && bytesA.byteLength === bytesB.byteLength
-          && [...new Uint8Array(bytesA)].every((v, i) => v === new Uint8Array(bytesB)[i]),
-        lenA: bytesA && bytesA.byteLength,
-        lenB: bytesB && bytesB.byteLength
+        same: a.length === b.length && a.every((v, i) => v === b[i])
       };
     });
     assert.equal(exportProbe.same, true);

@@ -386,29 +386,36 @@
     target.stroke();
   }
 
-  // Screen-fixed cell size (CSS px): zoom does not change on-screen spacing;
-  // pan phase keeps the grid locked to the content like graph paper.
-  function paintScreenGrid(target)
+  // World-space lattice (cell = gridSize). Zoom/pan lock grid to the drawing;
+  // at low zoom draw every 2^n-th line so on-screen spacing stays >= ~8px.
+  function paintWorldGrid(target)
   {
     const cell = Geo.clampGridSize(state.gridSize);
+    const step = Geo.gridRenderStep(cell, state.scale, 8);
     const viewW = window.innerWidth;
     const viewH = window.innerHeight;
-    const originX = Geo.screenGridPhase(state.panX, cell);
-    const originY = Geo.screenGridPhase(state.panY, cell);
+    const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+    const br = Geo.screenToWorld(viewW, viewH, state.panX, state.panY, state.scale);
+    const startX = Math.floor(tl.x / step) * step;
+    const startY = Math.floor(tl.y / step) * step;
+    const endX = br.x + step;
+    const endY = br.y + step;
     target.save();
     target.setTransform(dpr, 0, 0, dpr, 0, 0);
     target.strokeStyle = GRID_LINE;
     target.lineWidth = 1;
     target.beginPath();
-    for (let x = originX; x <= viewW; x += cell)
+    for (let x = startX; x <= endX; x += step)
     {
-      target.moveTo(Math.round(x) + 0.5, 0);
-      target.lineTo(Math.round(x) + 0.5, viewH);
+      const sx = Math.round(x * state.scale + state.panX) + 0.5;
+      target.moveTo(sx, 0);
+      target.lineTo(sx, viewH);
     }
-    for (let y = originY; y <= viewH; y += cell)
+    for (let y = startY; y <= endY; y += step)
     {
-      target.moveTo(0, Math.round(y) + 0.5);
-      target.lineTo(viewW, Math.round(y) + 0.5);
+      const sy = Math.round(y * state.scale + state.panY) + 0.5;
+      target.moveTo(0, sy);
+      target.lineTo(viewW, sy);
     }
     target.stroke();
     target.restore();
@@ -437,7 +444,7 @@
 
     if (state.grid)
     {
-      paintScreenGrid(ctx);
+      paintWorldGrid(ctx);
     }
 
     ctx.save();

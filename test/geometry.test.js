@@ -46,17 +46,21 @@ test('adaptive grid spacing grows when zoomed far out', () =>
   assert.ok(Geo.adaptiveGridSpacing(0.02, 32) * 0.02 >= 16);
 });
 
-test('screen grid size clamps and phase follows pan independently of zoom', () =>
+test('world grid size clamps and render step thins by 2^n when zoomed out', () =>
 {
   assert.equal(Geo.clampGridSize(8), Geo.GRID_SIZE_MIN);
   assert.equal(Geo.clampGridSize(400), Geo.GRID_SIZE_MAX);
   assert.equal(Geo.clampGridSize(40), 40);
-  assert.equal(Geo.screenGridPhase(0, 40), 0);
-  assert.equal(Geo.screenGridPhase(40, 40), 0);
-  assert.equal(Geo.screenGridPhase(55, 40), 15);
-  assert.equal(Geo.screenGridPhase(-5, 40), 35);
-  // Same pan → same phase regardless of drawing scale (API is pan-only).
-  assert.equal(Geo.screenGridPhase(100, 40), Geo.screenGridPhase(100, 40));
+  assert.equal(Geo.gridRenderStep(40, 1, 8), 40);
+  assert.equal(Geo.gridRenderStep(40, 0.5, 8), 40);
+  // 40 * 0.1 = 4px < 8 → step 80; 40 * 0.02 = 0.8 → keep doubling.
+  assert.equal(Geo.gridRenderStep(40, 0.1, 8), 80);
+  const far = Geo.gridRenderStep(40, 0.02, 8);
+  assert.ok(far >= 40);
+  assert.equal(far % 40, 0);
+  assert.ok(far * 0.02 >= 8);
+  // Thinned lines still sit on the true lattice.
+  assert.equal(far / 40 % 1, 0);
 });
 
 test('nascent stroke is cancelled for a quick second finger', () =>

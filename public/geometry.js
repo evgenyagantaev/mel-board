@@ -182,6 +182,21 @@
     return phase;
   }
 
+  // World-space step for drawing: skip 2^n minor lines when zoomed out so
+  // on-screen spacing stays >= minScreenPx, while lines still hit the lattice.
+  function gridRenderStep(cell, scale, minScreenPx)
+  {
+    const c = clampGridSize(cell);
+    const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    const minPx = minScreenPx == null ? 8 : minScreenPx;
+    let step = c;
+    while (step * s < minPx)
+    {
+      step *= 2;
+    }
+    return step;
+  }
+
   function formatZoomPercent(scale)
   {
     const clamped = clampScale(scale);
@@ -303,6 +318,7 @@
     GRID_SIZE_DEFAULT,
     clampGridSize,
     screenGridPhase,
+    gridRenderStep,
     formatZoomPercent,
     distToSegment,
     strokeHits,
