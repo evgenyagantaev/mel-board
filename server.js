@@ -96,10 +96,10 @@ function isDurableMessage(message)
     return false;
   }
   // Never silently drop commits or hello — lost strokes disappear after reload.
+  // Resync is rate-limited separately so snapshot floods cannot bypass budgets.
   return message.type === 'hello'
     || message.type === 'stroke'
-    || message.type === 'cancel-live'
-    || message.type === 'resync';
+    || message.type === 'cancel-live';
 }
 
 const httpRate = new Map();
@@ -178,7 +178,7 @@ app.post('/api/message', (req, res) =>
     res.status(400).json({ error: 'bad_request' });
     return;
   }
-  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live' || message.type === 'resync')))
+  if (!allowHttpClient(clientId) && !(message && (message.type === 'stroke' || message.type === 'hello' || message.type === 'cancel-live')))
   {
     res.status(429).json({ error: 'rate_limited' });
     return;

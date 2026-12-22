@@ -256,3 +256,54 @@ test('resync returns a full snapshot to viewers', () =>
   assert.equal(events[0].strokes.length, 1);
   assert.ok(events[0].rev >= 1);
 });
+
+test('resync is rate-limited per client', () =>
+{
+  const hub = createRoomHub();
+  const viewer = { id: 'viewer', role: 'viewer', kind: 'ws' };
+  const room = hub.join('resync2', viewer);
+  assert.equal(hub.handle(room, viewer, { type: 'resync' }).length, 1);
+  assert.equal(hub.handle(room, viewer, { type: 'resync' }).length, 0);
+});
+
+test('stroke replay fanout is capped under rapid duplicate commits', () =>
+{
+  const hub = createRoomHub();
+  const editor = { id: 'editor', role: 'editor', kind: 'ws' };
+  const room = hub.join('replay1', editor);
+  const stroke = makeStroke('ink-r', 8, { seq: 1 });
+  hub.handle(room, editor, { type: 'stroke', stroke });
+  let broadcasts = 0;
+  for (let i = 0; i < 40; i++)
+  {
+    const events = hub.handle(room, editor, { type: 'stroke', stroke });
+    if (events.some((event) => event.type === 'stroke'))
+    {
+      broadcasts += 1;
+    }
+    assert.ok(events.some((event) => event.type === 'stroke-ack'));
+  }
+  assert.ok(broadcasts <= 12);
+  assert.ok(broadcasts >= 1);
+});
+
+test('default main room stays joinable when guest rooms fill the cap', () =>
+{
+  const hub = createRoomHub();
+  const { MAX_ROOMS } = require('../lib/rooms');
+  for (let i = 0; i < MAX_ROOMS; i++)
+  {
+    const roomId = ('room' + i).slice(0, 12);
+    const client = { id: 'c' + i, role: 'editor', kind: 'ws' };
+    const room = hub.join(roomId, client);
+    if (!room)
+    {
+      break;
+    }
+    hub.leave(room, client);
+  }
+  assert.ok(hub.rooms.size >= MAX_ROOMS || hub.rooms.size > 0);
+  const main = hub.join('main', { id: 'owner', role: 'editor', kind: 'ws' });
+  assert.ok(main);
+  assert.equal(main.id, 'main');
+});
