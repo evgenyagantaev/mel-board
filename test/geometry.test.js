@@ -16,12 +16,34 @@ test('pinch zoom stays anchored and pans with the midpoint', () =>
   assert.ok(Math.abs(mapped.y - nextMid.y) < 1e-9);
 });
 
-test('zoom is clamped between 0.25 and 6', () =>
+test('zoom is clamped between 0.02 and 8', () =>
 {
-  assert.equal(Geo.clampScale(0.01), 0.25);
-  assert.equal(Geo.clampScale(20), 6);
+  assert.equal(Geo.MIN_SCALE, 0.02);
+  assert.equal(Geo.MAX_SCALE, 8);
+  assert.equal(Geo.clampScale(0.01), 0.02);
+  assert.equal(Geo.clampScale(0.02), 0.02);
+  assert.equal(Geo.clampScale(20), 8);
   const zoomed = Geo.zoomAt(0, 0, 5, 10, 10, 40);
-  assert.equal(zoomed.scale, 6);
+  assert.equal(zoomed.scale, 8);
+  assert.equal(Geo.formatZoomPercent(0.02), '2%');
+  assert.equal(Geo.formatZoomPercent(0.025), '3%');
+  assert.equal(Geo.formatZoomPercent(1), '100%');
+});
+
+test('fit all can zoom out below former 25% floor for huge boards', () =>
+{
+  const bounds = { minX: 0, minY: 0, maxX: 20000, maxY: 12000 };
+  const fitted = Geo.fitBounds(bounds, 800, 600, 40);
+  assert.ok(fitted.scale < 0.25);
+  assert.ok(fitted.scale >= Geo.MIN_SCALE);
+  assert.ok(fitted.scale <= 0.05);
+});
+
+test('adaptive grid spacing grows when zoomed far out', () =>
+{
+  assert.equal(Geo.adaptiveGridSpacing(1, 32), 32);
+  assert.ok(Geo.adaptiveGridSpacing(0.02, 32) >= 1024);
+  assert.ok(Geo.adaptiveGridSpacing(0.02, 32) * 0.02 >= 16);
 });
 
 test('nascent stroke is cancelled for a quick second finger', () =>

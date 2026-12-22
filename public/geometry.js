@@ -1,7 +1,7 @@
 (function (root)
 {
-  const MIN_SCALE = 0.25;
-  const MAX_SCALE = 6;
+  const MIN_SCALE = 0.02;
+  const MAX_SCALE = 8;
   const NASCENT_MS = 80;
   const NASCENT_MOVE_PX = 14;
 
@@ -132,6 +132,32 @@
     };
   }
 
+  // Keep grid dots ~16–48px apart on screen so far zoom-out never moirés.
+  function adaptiveGridSpacing(scale, base)
+  {
+    const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    let spacing = base == null ? 32 : base;
+    if (!(spacing > 0))
+    {
+      spacing = 32;
+    }
+    while (spacing * safeScale < 16)
+    {
+      spacing *= 2;
+    }
+    while (spacing > 32 && spacing * safeScale > 48)
+    {
+      spacing /= 2;
+    }
+    return spacing;
+  }
+
+  function formatZoomPercent(scale)
+  {
+    const clamped = clampScale(scale);
+    return Math.max(1, Math.round(clamped * 100)) + '%';
+  }
+
   function distToSegment(px, py, ax, ay, bx, by)
   {
     const dx = bx - ax;
@@ -241,6 +267,8 @@
     shouldCancelNascentStroke,
     strokeBounds,
     fitBounds,
+    adaptiveGridSpacing,
+    formatZoomPercent,
     distToSegment,
     strokeHits,
     simplifyRdp,

@@ -277,8 +277,11 @@
     {
       return;
     }
+    const worldWidth = (stroke.width || WIDTHS[1]) * (scaleBoost || 1);
+    // Keep a subtle ~0.6px screen floor so chalk stays visible at 2–10% zoom.
+    const minWorld = 0.6 / Math.max(state.scale, 1e-6);
     target.strokeStyle = stroke.color || COLORS[0];
-    target.lineWidth = (stroke.width || WIDTHS[1]) * (scaleBoost || 1);
+    target.lineWidth = Math.max(worldWidth, minWorld);
     target.lineCap = 'round';
     target.lineJoin = 'round';
     target.beginPath();
@@ -292,6 +295,24 @@
       target.lineTo(points[0].x + 0.01, points[0].y);
     }
     target.stroke();
+  }
+
+  function paintGrid(target)
+  {
+    const spacing = Geo.adaptiveGridSpacing(state.scale, 32);
+    const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
+    const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
+    const startX = Math.floor(tl.x / spacing) * spacing;
+    const startY = Math.floor(tl.y / spacing) * spacing;
+    const dot = Math.max(1.2 / state.scale, spacing * 0.03);
+    target.fillStyle = 'rgba(245, 245, 240, 0.12)';
+    for (let x = startX; x <= br.x; x += spacing)
+    {
+      for (let y = startY; y <= br.y; y += spacing)
+      {
+        target.fillRect(x, y, dot, dot);
+      }
+    }
   }
 
   function paint()
@@ -316,19 +337,7 @@
 
     if (state.grid)
     {
-      const spacing = 32;
-      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
-      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
-      const startX = Math.floor(tl.x / spacing) * spacing;
-      const startY = Math.floor(tl.y / spacing) * spacing;
-      ctx.fillStyle = 'rgba(245, 245, 240, 0.12)';
-      for (let x = startX; x <= br.x; x += spacing)
-      {
-        for (let y = startY; y <= br.y; y += spacing)
-        {
-          ctx.fillRect(x, y, 1.2 / state.scale, 1.2 / state.scale);
-        }
-      }
+      paintGrid(ctx);
     }
 
     for (const stroke of state.strokes)
@@ -340,7 +349,7 @@
       drawStroke(ctx, state.current);
     }
     ctx.restore();
-    ui.zoomLabel.textContent = Math.round(state.scale * 100) + '%';
+    ui.zoomLabel.textContent = Geo.formatZoomPercent(state.scale);
   }
 
   function requestRender()
@@ -394,19 +403,7 @@
     }
     if (state.grid)
     {
-      const spacing = 32;
-      const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
-      const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
-      const startX = Math.floor(tl.x / spacing) * spacing;
-      const startY = Math.floor(tl.y / spacing) * spacing;
-      target.fillStyle = 'rgba(245, 245, 240, 0.12)';
-      for (let x = startX; x <= br.x; x += spacing)
-      {
-        for (let y = startY; y <= br.y; y += spacing)
-        {
-          target.fillRect(x, y, 1.2 / state.scale, 1.2 / state.scale);
-        }
-      }
+      paintGrid(target);
     }
     for (const stroke of state.strokes)
     {
