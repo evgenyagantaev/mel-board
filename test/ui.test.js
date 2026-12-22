@@ -266,3 +266,127 @@ test('bare root URL joins shared main room for editor and mirror', async () =>
     child.kill('SIGTERM');
   }
 });
+
+test('grid is local view aid: size independent of zoom, not dirty, not in export', async () =>
+{
+  const port = 4124;
+  const child = await startServer(port);
+  let browser;
+  try
+  {
+    browser = await launchBrowser();
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await page.goto('http://127.0.0.1:' + port + '/?room=uigrid1', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+    await page.evaluate(() => localStorage.removeItem('mel-v2:grid-prefs'));
+
+    await page.mouse.move(300, 280);
+    await page.mouse.down();
+    await page.mouse.move(480, 340, { steps: 10 });
+    await page.mouse.up();
+    await page.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    const before = await page.evaluate(() =>
+    {
+      const st = window.MelBoard.getState();
+      return {
+        scale: st.scale,
+        panX: st.panX,
+        panY: st.panY,
+        stroke0: st.strokes[0].points[0],
+        dirty: st.dirty,
+        localEditVersion: st.localEditVersion,
+        lastUploadedEditVersion: st.lastUploadedEditVersion
+      };
+    });
+
+    await page.click('#gridBtn');
+    await page.waitForFunction(() => window.MelBoard.getState().grid === true, { timeout: 2000 });
+    const sizeVisible = await page.evaluate(() =>
+    {
+      const group = document.getElementById('gridSizeGroup');
+      return group && !group.classList.contains('hidden');
+    });
+    assert.equal(sizeVisible, true);
+
+    await page.click('#gridBiggerBtn');
+    await page.waitForFunction(() => window.MelBoard.getState().gridSize > 40, { timeout: 2000 });
+
+    const afterGrid = await page.evaluate(() =>
+    {
+      const st = window.MelBoard.getState();
+      return {
+        grid: st.grid,
+        gridSize: st.gridSize,
+        scale: st.scale,
+        panX: st.panX,
+        panY: st.panY,
+        stroke0: st.strokes[0].points[0],
+        dirty: st.dirty,
+        localEditVersion: st.localEditVersion,
+        lastUploadedEditVersion: st.lastUploadedEditVersion,
+        prefs: JSON.parse(localStorage.getItem('mel-v2:grid-prefs') || '{}')
+      };
+    });
+    assert.equal(afterGrid.grid, true);
+    assert.ok(afterGrid.gridSize > 40);
+    assert.equal(afterGrid.scale, before.scale);
+    assert.equal(afterGrid.panX, before.panX);
+    assert.equal(afterGrid.panY, before.panY);
+    assert.equal(afterGrid.stroke0.x, before.stroke0.x);
+    assert.equal(afterGrid.stroke0.y, before.stroke0.y);
+    assert.equal(afterGrid.localEditVersion, before.localEditVersion);
+    assert.equal(afterGrid.dirty, before.dirty);
+    assert.equal(afterGrid.prefs.grid, true);
+    assert.equal(afterGrid.prefs.gridSize, afterGrid.gridSize);
+
+    // Zoom changes drawing scale but not the configured on-screen grid cell size.
+    await page.evaluate(() =>
+    {
+      const canvas = document.getElementById('board');
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaY: -180,
+        clientX: 640,
+        clientY: 400,
+        bubbles: true
+      }));
+    });
+    const afterZoom = await page.evaluate(() =>
+    {
+      const st = window.MelBoard.getState();
+      return { scale: st.scale, gridSize: st.gridSize };
+    });
+    assert.ok(afterZoom.scale > before.scale);
+    assert.equal(afterZoom.gridSize, afterGrid.gridSize);
+
+    // Viewport PNG export must not include grid pixels (board color only at empty corner).
+    const exportProbe = await page.evaluate(async () =>
+    {
+      window.MelBoard.setGridEnabled(true);
+      const withGrid = await window.MelBoard.renderViewportNow();
+      // paintWorld omits grid; sample a corner that should stay board-dark if only grid differed.
+      // Compare blob sizes: with strokes present, enabling grid must not change export bytes.
+      const bytesA = withGrid.blob ? await withGrid.blob.arrayBuffer() : null;
+      window.MelBoard.setGridEnabled(false);
+      const noGrid = await window.MelBoard.renderViewportNow();
+      const bytesB = noGrid.blob ? await noGrid.blob.arrayBuffer() : null;
+      window.MelBoard.setGridEnabled(true);
+      return {
+        same: bytesA && bytesB && bytesA.byteLength === bytesB.byteLength
+          && [...new Uint8Array(bytesA)].every((v, i) => v === new Uint8Array(bytesB)[i]),
+        lenA: bytesA && bytesA.byteLength,
+        lenB: bytesB && bytesB.byteLength
+      };
+    });
+    assert.equal(exportProbe.same, true);
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});

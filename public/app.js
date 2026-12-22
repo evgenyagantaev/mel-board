@@ -8,6 +8,9 @@
   const META_POLL_MS = 1000;
   const MAX_EXPORT_EDGE = 2400;
   const STORAGE_KEY = 'mel-v2';
+  const GRID_PREFS_KEY = 'mel-v2:grid-prefs';
+  const GRID_SIZE_STEP = 8;
+  const GRID_LINE = 'rgba(120, 170, 210, 0.28)';
 
   const canvas = document.getElementById('board');
   const ctx = canvas.getContext('2d', { alpha: false });
@@ -23,6 +26,7 @@
     color: COLORS[0],
     width: WIDTHS[1],
     grid: false,
+    gridSize: Geo.GRID_SIZE_DEFAULT,
     scale: 1,
     panX: 0,
     panY: 0,
@@ -67,6 +71,10 @@
     eraseBtn: document.getElementById('eraseBtn'),
     handBtn: document.getElementById('handBtn'),
     gridBtn: document.getElementById('gridBtn'),
+    gridSizeGroup: document.getElementById('gridSizeGroup'),
+    gridSmallerBtn: document.getElementById('gridSmallerBtn'),
+    gridBiggerBtn: document.getElementById('gridBiggerBtn'),
+    gridSizeLabel: document.getElementById('gridSizeLabel'),
     undoBtn: document.getElementById('undoBtn'),
     redoBtn: document.getElementById('redoBtn'),
     sendBtn: document.getElementById('sendBtn'),
@@ -127,11 +135,11 @@
 
   function viewKey()
   {
+    // Framing only — grid is a local view aid and must not dirty «Отправить».
     return [
       Math.round(state.scale * 1000) / 1000,
       Math.round(state.panX),
-      Math.round(state.panY),
-      state.grid ? 1 : 0
+      Math.round(state.panY)
     ].join('|');
   }
 
@@ -173,6 +181,84 @@
     return STORAGE_KEY + ':' + state.room + (viewMode ? ':view' : ':edit');
   }
 
+  function persistGridPrefs()
+  {
+    try
+    {
+      localStorage.setItem(GRID_PREFS_KEY, JSON.stringify({
+        grid: state.grid,
+        gridSize: state.gridSize
+      }));
+    }
+    catch (_err)
+    {
+    }
+  }
+
+  function restoreGridPrefs()
+  {
+    try
+    {
+      const raw = localStorage.getItem(GRID_PREFS_KEY);
+      if (!raw)
+      {
+        return;
+      }
+      const data = JSON.parse(raw);
+      state.grid = !!data.grid;
+      if (data.gridSize != null)
+      {
+        state.gridSize = Geo.clampGridSize(data.gridSize);
+      }
+    }
+    catch (_err)
+    {
+    }
+  }
+
+  function updateGridUi()
+  {
+    ui.gridBtn.classList.toggle('active', state.grid);
+    if (ui.gridSizeGroup)
+    {
+      ui.gridSizeGroup.classList.toggle('hidden', !state.grid);
+    }
+    if (ui.gridSizeLabel)
+    {
+      ui.gridSizeLabel.textContent = String(state.gridSize);
+    }
+    if (ui.gridSmallerBtn)
+    {
+      ui.gridSmallerBtn.disabled = state.gridSize <= Geo.GRID_SIZE_MIN;
+    }
+    if (ui.gridBiggerBtn)
+    {
+      ui.gridBiggerBtn.disabled = state.gridSize >= Geo.GRID_SIZE_MAX;
+    }
+  }
+
+  function setGridEnabled(on)
+  {
+    state.grid = !!on;
+    persistGridPrefs();
+    updateGridUi();
+    requestRender();
+  }
+
+  function setGridSize(size)
+  {
+    const next = Geo.clampGridSize(size);
+    if (next === state.gridSize)
+    {
+      updateGridUi();
+      return;
+    }
+    state.gridSize = next;
+    persistGridPrefs();
+    updateGridUi();
+    requestRender();
+  }
+
   function persistLocal()
   {
     try
@@ -186,8 +272,7 @@
         lastSentViewKey: state.lastSentViewKey,
         scale: state.scale,
         panX: state.panX,
-        panY: state.panY,
-        grid: state.grid
+        panY: state.panY
       };
       localStorage.setItem(storageKey(), JSON.stringify(payload));
     }
@@ -242,8 +327,12 @@
       {
         state.panY = data.panY;
       }
-      state.grid = !!data.grid;
-      ui.gridBtn.classList.toggle('active', state.grid);
+      // Migrate legacy per-room grid flag once into device prefs if unset.
+      if (typeof data.grid === 'boolean' && !localStorage.getItem(GRID_PREFS_KEY))
+      {
+        state.grid = !!data.grid;
+        persistGridPrefs();
+      }
     }
     catch (_err)
     {
@@ -297,22 +386,32 @@
     target.stroke();
   }
 
-  function paintGrid(target)
+  // Screen-fixed cell size (CSS px): zoom does not change on-screen spacing;
+  // pan phase keeps the grid locked to the content like graph paper.
+  function paintScreenGrid(target)
   {
-    const spacing = Geo.adaptiveGridSpacing(state.scale, 32);
-    const tl = Geo.screenToWorld(0, 0, state.panX, state.panY, state.scale);
-    const br = Geo.screenToWorld(window.innerWidth, window.innerHeight, state.panX, state.panY, state.scale);
-    const startX = Math.floor(tl.x / spacing) * spacing;
-    const startY = Math.floor(tl.y / spacing) * spacing;
-    const dot = Math.max(1.2 / state.scale, spacing * 0.03);
-    target.fillStyle = 'rgba(245, 245, 240, 0.12)';
-    for (let x = startX; x <= br.x; x += spacing)
+    const cell = Geo.clampGridSize(state.gridSize);
+    const viewW = window.innerWidth;
+    const viewH = window.innerHeight;
+    const originX = Geo.screenGridPhase(state.panX, cell);
+    const originY = Geo.screenGridPhase(state.panY, cell);
+    target.save();
+    target.setTransform(dpr, 0, 0, dpr, 0, 0);
+    target.strokeStyle = GRID_LINE;
+    target.lineWidth = 1;
+    target.beginPath();
+    for (let x = originX; x <= viewW; x += cell)
     {
-      for (let y = startY; y <= br.y; y += spacing)
-      {
-        target.fillRect(x, y, dot, dot);
-      }
+      target.moveTo(Math.round(x) + 0.5, 0);
+      target.lineTo(Math.round(x) + 0.5, viewH);
     }
+    for (let y = originY; y <= viewH; y += cell)
+    {
+      target.moveTo(0, Math.round(y) + 0.5);
+      target.lineTo(viewW, Math.round(y) + 0.5);
+    }
+    target.stroke();
+    target.restore();
   }
 
   function paint()
@@ -320,10 +419,10 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = BOARD;
     ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
     ctx.save();
     ctx.translate(state.panX, state.panY);
     ctx.scale(state.scale, state.scale);
-
     if (state.remoteImage)
     {
       const img = state.remoteImage;
@@ -334,12 +433,16 @@
         ctx.drawImage(img, -w / 2, -h / 2, w, h);
       }
     }
+    ctx.restore();
 
     if (state.grid)
     {
-      paintGrid(ctx);
+      paintScreenGrid(ctx);
     }
 
+    ctx.save();
+    ctx.translate(state.panX, state.panY);
+    ctx.scale(state.scale, state.scale);
     for (const stroke of state.strokes)
     {
       drawStroke(ctx, stroke);
@@ -391,6 +494,7 @@
 
   function paintWorld(target)
   {
+    // No grid here — local view aid only; never baked into send / PNG / copy.
     if (state.remoteImage)
     {
       const img = state.remoteImage;
@@ -400,10 +504,6 @@
       {
         target.drawImage(img, -w / 2, -h / 2, w, h);
       }
-    }
-    if (state.grid)
-    {
-      paintGrid(target);
     }
     for (const stroke of state.strokes)
     {
@@ -1254,11 +1354,22 @@
     ui.handBtn.addEventListener('click', () => setTool(state.tool === 'hand' ? 'draw' : 'hand'));
     ui.gridBtn.addEventListener('click', () =>
     {
-      state.grid = !state.grid;
-      ui.gridBtn.classList.toggle('active', state.grid);
-      markViewChanged();
-      requestRender();
+      setGridEnabled(!state.grid);
     });
+    if (ui.gridSmallerBtn)
+    {
+      ui.gridSmallerBtn.addEventListener('click', () =>
+      {
+        setGridSize(state.gridSize - GRID_SIZE_STEP);
+      });
+    }
+    if (ui.gridBiggerBtn)
+    {
+      ui.gridBiggerBtn.addEventListener('click', () =>
+      {
+        setGridSize(state.gridSize + GRID_SIZE_STEP);
+      });
+    }
     ui.undoBtn.addEventListener('click', performUndo);
     ui.redoBtn.addEventListener('click', performRedo);
     document.getElementById('clearBtn').addEventListener('click', () => ui.confirmClear.classList.remove('hidden'));
@@ -1354,6 +1465,7 @@
         panY: state.panY,
         tool: state.tool,
         grid: state.grid,
+        gridSize: state.gridSize,
         current: state.current,
         viewMode,
         connected: state.connected,
@@ -1371,6 +1483,8 @@
         autoUpload: false
       };
     },
+    setGridEnabled,
+    setGridSize,
     async sendNow()
     {
       const result = await sendViewportSnapshot();
@@ -1387,9 +1501,11 @@
     }
   };
 
+  restoreGridPrefs();
   restoreLocal();
   setupMode();
   setupUi();
+  updateGridUi();
   bindCanvas();
   resize();
   syncHistoryButtons();

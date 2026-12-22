@@ -183,6 +183,51 @@ body.viewer #board
 .width-dot.mid { width: 10px; height: 10px; }
 .width-dot.thick { width: 14px; height: 14px; }
 
+.grid-size-group
+{
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.grid-size-btn
+{
+  min-width: 44px;
+  padding: 8px 10px;
+  font-size: 20px;
+  line-height: 1;
+  font-weight: 700;
+}
+
+.grid-size-label
+{
+  min-width: 2.25rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+@media (max-width: 420px)
+{
+  .toolbar
+  {
+    gap: 6px;
+    padding: 6px;
+  }
+
+  .tool, .zoom-chip button, .viewer-bar button, .show-toolbar, .modal-actions button
+  {
+    padding: 8px 10px;
+    font-size: 14px;
+  }
+
+  .brand
+  {
+    display: none;
+  }
+}
+
 .zoom-chip, .status-chip, .viewer-bar
 {
   position: fixed;

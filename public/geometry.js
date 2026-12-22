@@ -152,6 +152,36 @@
     return spacing;
   }
 
+  const GRID_SIZE_MIN = 16;
+  const GRID_SIZE_MAX = 128;
+  const GRID_SIZE_DEFAULT = 40;
+
+  function clampGridSize(size)
+  {
+    const n = Math.round(Number(size));
+    if (!Number.isFinite(n))
+    {
+      return GRID_SIZE_DEFAULT;
+    }
+    return Math.min(GRID_SIZE_MAX, Math.max(GRID_SIZE_MIN, n));
+  }
+
+  // Positive modulo so pan phase stays in [0, cell).
+  function screenGridPhase(pan, cell)
+  {
+    const c = clampGridSize(cell);
+    if (!Number.isFinite(pan))
+    {
+      return 0;
+    }
+    let phase = pan % c;
+    if (phase < 0)
+    {
+      phase += c;
+    }
+    return phase;
+  }
+
   function formatZoomPercent(scale)
   {
     const clamped = clampScale(scale);
@@ -268,6 +298,11 @@
     strokeBounds,
     fitBounds,
     adaptiveGridSpacing,
+    GRID_SIZE_MIN,
+    GRID_SIZE_MAX,
+    GRID_SIZE_DEFAULT,
+    clampGridSize,
+    screenGridPhase,
     formatZoomPercent,
     distToSegment,
     strokeHits,
