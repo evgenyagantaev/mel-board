@@ -5,21 +5,57 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="theme-color" content="#161b18">
+  <meta name="theme-color" content="#141916">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Мел</title>
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <canvas id="board" aria-label="Меловая доска"></canvas>
+
+  <div id="statusChip" class="status-chip">нет связи</div>
+
+  <div id="topActions" class="top-actions" role="toolbar" aria-label="История и навигация">
+    <button type="button" class="icon-btn" id="undoBtn" aria-label="Отмена" title="Отмена">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M9 14L4 9l5-5" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M4 9h10a6 6 0 0 1 0 12h-3" />
+      </svg>
+    </button>
+    <button type="button" class="icon-btn" id="redoBtn" aria-label="Повтор" title="Повтор">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M15 14l5-5-5-5" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M20 9H10a6 6 0 0 0 0 12h3" />
+      </svg>
+    </button>
+    <button type="button" class="icon-btn" id="handBtn" aria-label="Рука" title="Рука — панорамирование">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M11 12V4.5a1.5 1.5 0 0 1 3 0V12" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M14 12V5.5a1.5 1.5 0 0 1 3 0V14" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M17 14v-2a1.5 1.5 0 0 1 3 0v5.5a5.5 5.5 0 0 1-11 0V13" />
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          d="M5 13v2.5a2 2 0 0 0 1 1.73" />
+      </svg>
+    </button>
+  </div>
 
   <div id="zoomChip" class="zoom-chip">
     <span id="zoomLabel">100%</span>
     <button type="button" id="resetViewBtn">Сброс вида</button>
     <button type="button" id="fitAllBtn">Поместить всё</button>
   </div>
-
-  <div id="statusChip" class="status-chip">нет связи</div>
 
   <div id="viewerBar" class="viewer-bar hidden">
     <strong>Зеркало</strong>
@@ -48,17 +84,24 @@
 
     <div class="group">
       <button type="button" class="tool" id="eraseBtn">Ластик</button>
-      <button type="button" class="tool" id="handBtn">Рука</button>
-      <button type="button" class="tool" id="gridBtn">Сетка</button>
+      <button type="button" class="tool" id="gridBtn" aria-label="Сетка">Сетка</button>
+      <div id="gridSizeGroup" class="grid-size-group" role="group" aria-label="Размер клетки сетки">
+        <button type="button" class="tool grid-size-btn" id="gridSmallerBtn" aria-label="Мельче сетка">−</button>
+        <span id="gridSizeLabel" class="grid-size-label" aria-live="polite">100%</span>
+        <button type="button" class="tool grid-size-btn" id="gridBiggerBtn" aria-label="Крупнее сетка">+</button>
+      </div>
     </div>
 
     <div class="group">
-      <button type="button" class="tool" id="undoBtn">Отмена</button>
-      <button type="button" class="tool" id="redoBtn">Повтор</button>
       <button type="button" class="tool" id="clearBtn">Очистить</button>
     </div>
 
     <div class="group">
+      <button type="button" class="tool send-btn" id="sendBtn" aria-label="Отправить видимую область на зеркало">
+        <span class="send-dot hidden" id="sendDirtyDot" aria-hidden="true"></span>
+        <span id="sendBtnLabel">Отправить</span>
+      </button>
+      <button type="button" class="tool" id="shareBtn" aria-label="Поделиться PNG видимой области">Поделиться</button>
       <button type="button" class="tool primary" id="copyBtn">В буфер</button>
       <button type="button" class="tool" id="pngBtn">PNG</button>
       <button type="button" class="tool" id="mirrorBtn">Зеркало</button>
