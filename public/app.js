@@ -1129,6 +1129,21 @@
     URL.revokeObjectURL(url);
   }
 
+  function melDownloadFilename(date)
+  {
+    const d = date instanceof Date ? date : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return 'mel-'
+      + d.getFullYear()
+      + pad(d.getMonth() + 1)
+      + pad(d.getDate())
+      + '-'
+      + pad(d.getHours())
+      + pad(d.getMinutes())
+      + pad(d.getSeconds())
+      + '.png';
+  }
+
   async function shareViewportPng()
   {
     if (viewMode)
@@ -1141,24 +1156,9 @@
       showToast('Доска пуста');
       return;
     }
-    const file = new File([shot.blob], 'mel.png', { type: 'image/png' });
-    try
-    {
-      if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share)
-      {
-        await navigator.share({ files: [file], title: 'Мел' });
-        return;
-      }
-    }
-    catch (err)
-    {
-      if (err && err.name === 'AbortError')
-      {
-        return;
-      }
-      // Fall through to download when share fails for other reasons.
-    }
-    downloadPngBlob(shot.blob, 'mel.png');
+    // Direct browser download only — no navigator.share (Android Grok Bot
+    // share sheet does not let the user pick a specific bot).
+    downloadPngBlob(shot.blob, melDownloadFilename());
     showToast('PNG сохранён');
   }
 
@@ -1641,6 +1641,7 @@
       const result = await sendViewportSnapshot();
       return Object.assign({ result }, window.MelBoard.getState());
     },
+    melDownloadFilename,
     async shareNow()
     {
       await shareViewportPng();

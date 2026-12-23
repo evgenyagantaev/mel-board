@@ -337,13 +337,19 @@ test('top-bar hand toggles pan mode; undo/redo icons stay wired', async () =>
         inTop: !!(bar && bar.contains(undo) && bar.contains(redo) && bar.contains(hand)),
         undoDisabled: undo.disabled,
         redoDisabled: redo.disabled,
-        shareExists: !!document.getElementById('shareBtn')
+        shareLabel: (document.getElementById('shareBtn') || {}).textContent || '',
+        shareTitle: (document.getElementById('shareBtn') || {}).getAttribute('title') || ''
       };
     });
     assert.equal(top.inTop, true);
     assert.equal(top.undoDisabled, false);
     assert.equal(top.redoDisabled, true);
-    assert.equal(top.shareExists, true);
+    assert.equal(top.shareLabel, 'Сохранить');
+    assert.equal(top.shareTitle, 'Скачать PNG');
+    const stamped = await page.evaluate(() =>
+      window.MelBoard.melDownloadFilename(new Date(2026, 11, 23, 14, 5, 9))
+    );
+    assert.equal(stamped, 'mel-20261223-140509.png');
 
     await page.evaluate(() => window.MelBoard.toggleHandTool());
     await page.waitForFunction(() => window.MelBoard.getState().tool === 'hand', { timeout: 2000 });
