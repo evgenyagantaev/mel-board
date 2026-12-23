@@ -9,16 +9,64 @@
   const MAX_EXPORT_EDGE = 2400;
   const STORAGE_KEY = 'mel-v2';
   const GRID_PREFS_KEY = 'mel-v2:grid-prefs-v2';
+  const CLIENT_ID_KEY_BASE = 'mel-v2:client-id';
   const GRID_LINE = 'rgba(120, 170, 210, 0.28)';
 
   const canvas = document.getElementById('board');
   const ctx = canvas.getContext('2d', { alpha: false });
   const params = new URLSearchParams(location.search);
   const viewMode = params.get('view') === '1';
+  // Edit vs view keys stay distinct so a mirror tab on the same browser does
+  // not share the editor's senderId and ignore the tablet's «Отправить».
+  const CLIENT_ID_KEY = CLIENT_ID_KEY_BASE + (viewMode ? ':view' : ':edit');
+
+  // In-memory fallback when localStorage is unavailable (private mode quirks, etc.).
+  let memoryClientId = '';
+
+  function makeId()
+  {
+    if (window.crypto && crypto.randomUUID)
+    {
+      return crypto.randomUUID();
+    }
+    return 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  // Stable per browser/device (and mode) so own «Отправить» snapshots are still
+  // recognized after a page reload (server meta.senderId must match this id).
+  function resolveClientId()
+  {
+    try
+    {
+      const existing = localStorage.getItem(CLIENT_ID_KEY);
+      if (existing && typeof existing === 'string' && existing.length > 0)
+      {
+        memoryClientId = existing.slice(0, 64);
+        return memoryClientId;
+      }
+    }
+    catch (_err)
+    {
+      if (memoryClientId)
+      {
+        return memoryClientId;
+      }
+    }
+    const id = String(makeId()).slice(0, 64);
+    memoryClientId = id;
+    try
+    {
+      localStorage.setItem(CLIENT_ID_KEY, id);
+    }
+    catch (_err)
+    {
+    }
+    return id;
+  }
 
   const state = {
     room: ensureRoom(),
-    clientId: makeId(),
+    clientId: resolveClientId(),
     strokes: [],
     current: null,
     tool: 'draw',
@@ -86,15 +134,6 @@
     sendDirtyDot: document.getElementById('sendDirtyDot'),
     shareBtn: document.getElementById('shareBtn')
   };
-
-  function makeId()
-  {
-    if (window.crypto && crypto.randomUUID)
-    {
-      return crypto.randomUUID();
-    }
-    return 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-  }
 
   function ensureRoom()
   {

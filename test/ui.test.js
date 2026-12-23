@@ -308,6 +308,97 @@ test('editor send does not paint own snapshot as background; others still do', a
   }
 });
 
+test('after reload own sent snapshot stays off background with stable clientId', async () =>
+{
+  const port = 4127;
+  const child = await startServer(port);
+  let browser;
+  try
+  {
+    browser = await launchBrowser();
+    const editor = await browser.newPage();
+    await editor.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await editor.goto('http://127.0.0.1:' + port + '/?room=uireload1', { waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+
+    const before = await editor.evaluate(() =>
+    {
+      return {
+        clientId: window.MelBoard.getState().clientId,
+        stored: localStorage.getItem('mel-v2:client-id:edit')
+      };
+    });
+    assert.ok(before.clientId);
+    assert.equal(before.stored, before.clientId);
+
+    await editor.mouse.move(280, 260);
+    await editor.mouse.down();
+    await editor.mouse.move(460, 320, { steps: 10 });
+    await editor.mouse.up();
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    await editor.click('#sendBtn');
+    await editor.waitForFunction(() =>
+    {
+      const st = window.MelBoard.getState();
+      return st.lastUploadedEditVersion === st.localEditVersion && !st.uploading && st.lastOwnSentVersion >= 1;
+    }, { timeout: 5000 });
+
+    const metaBefore = await (await fetch('http://127.0.0.1:' + port + '/api/snapshot/meta?room=uireload1')).json();
+    assert.equal(metaBefore.senderId, before.clientId);
+    assert.ok(metaBefore.version >= 1);
+
+    // New page instance, same origin localStorage — simulates device reload.
+    await editor.reload({ waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+    await editor.evaluate(() => window.MelBoard.pollNow());
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    const after = await editor.evaluate(() =>
+    {
+      const st = window.MelBoard.getState();
+      return {
+        clientId: st.clientId,
+        stored: localStorage.getItem('mel-v2:client-id:edit'),
+        hasRemoteImage: st.hasRemoteImage,
+        lastSeenRemoteVersion: st.lastSeenRemoteVersion,
+        lastOwnSentVersion: st.lastOwnSentVersion
+      };
+    });
+    assert.equal(after.clientId, before.clientId);
+    assert.equal(after.stored, before.clientId);
+    assert.equal(after.hasRemoteImage, false);
+    assert.ok(after.lastSeenRemoteVersion >= metaBefore.version);
+    assert.ok(after.lastOwnSentVersion >= metaBefore.version);
+
+    const tiny = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    await fetch('http://127.0.0.1:' + port + '/api/snapshot?room=uireload1', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'image/png',
+        'X-Client-Id': 'other-device',
+        'X-Board-Width': '8',
+        'X-Board-Height': '8',
+        'X-Empty': '0'
+      },
+      body: tiny
+    });
+    await editor.evaluate(() => window.MelBoard.pollNow());
+    await editor.waitForFunction(() => window.MelBoard.getState().hasRemoteImage === true, { timeout: 5000 });
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});
+
 test('top-bar hand toggles pan mode; undo/redo icons stay wired', async () =>
 {
   const port = 4126;
