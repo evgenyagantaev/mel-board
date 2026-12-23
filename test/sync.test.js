@@ -102,6 +102,7 @@ test('snapshot upload increments version and image download returns bytes', asyn
     assert.equal(first.res.status, 200);
     assert.equal(first.body.ok, true);
     assert.equal(first.body.version, 1);
+    assert.equal(first.body.senderId, 'editor-1');
 
     const metaRes = await fetch('http://127.0.0.1:' + port + '/api/snapshot/meta?room=main');
     assert.equal(metaRes.headers.get('cache-control'), 'no-store');

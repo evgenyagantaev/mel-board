@@ -33,6 +33,7 @@
     localEditVersion: 0,
     lastUploadedEditVersion: -1,
     lastSeenRemoteVersion: 0,
+    lastOwnSentVersion: 0,
     remoteImage: null,
     remoteMeta: null,
     pointerDown: false,
@@ -55,6 +56,9 @@
   let gesture = null;
   let spaceDown = false;
   let ignoreDrawUntilUp = false;
+  let toolBeforeHand = 'draw';
+  let ownUploadInFlight = false;
+  let remoteApplyEpoch = 0;
   const pointers = new Map();
 
   const ui = {
@@ -63,6 +67,7 @@
     hideToolbarBtn: document.getElementById('hideToolbarBtn'),
     zoomLabel: document.getElementById('zoomLabel'),
     statusChip: document.getElementById('statusChip'),
+    topActions: document.getElementById('topActions'),
     viewerBar: document.getElementById('viewerBar'),
     followToggle: document.getElementById('followToggle'),
     toast: document.getElementById('toast'),
@@ -78,7 +83,8 @@
     redoBtn: document.getElementById('redoBtn'),
     sendBtn: document.getElementById('sendBtn'),
     sendBtnLabel: document.getElementById('sendBtnLabel'),
-    sendDirtyDot: document.getElementById('sendDirtyDot')
+    sendDirtyDot: document.getElementById('sendDirtyDot'),
+    shareBtn: document.getElementById('shareBtn')
   };
 
   function makeId()
@@ -602,6 +608,39 @@
     });
   }
 
+  function noteOwnSentVersion(version)
+  {
+    if (typeof version !== 'number' || version <= 0)
+    {
+      return;
+    }
+    state.lastOwnSentVersion = Math.max(state.lastOwnSentVersion, version);
+    state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, version);
+  }
+
+  function isOwnSnapshot(meta)
+  {
+    if (!meta)
+    {
+      return false;
+    }
+    if (meta.senderId && meta.senderId === state.clientId)
+    {
+      return true;
+    }
+    if (typeof meta.version === 'number' && meta.version > 0 && meta.version <= state.lastOwnSentVersion)
+    {
+      return true;
+    }
+    // SSE can beat the PUT response: while our upload is in flight, ignore
+    // anonymous/own events so we never paint our own send onto the background.
+    if (ownUploadInFlight && (!meta.senderId || meta.senderId === state.clientId))
+    {
+      return true;
+    }
+    return false;
+  }
+
   async function sendViewportSnapshot()
   {
     if (viewMode || state.uploading)
@@ -611,6 +650,7 @@
     const editVersion = state.localEditVersion;
     const sentView = viewKey();
     state.uploading = true;
+    ownUploadInFlight = true;
     ui.sendBtn.disabled = true;
     ui.sendBtn.classList.add('sending');
     ui.sendBtn.classList.remove('sent');
@@ -655,7 +695,7 @@
       state.lastSentViewKey = sentView;
       if (data && typeof data.version === 'number')
       {
-        state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, data.version);
+        noteOwnSentVersion(data.version);
       }
       persistLocal();
       setStatus('на связи', true);
@@ -681,6 +721,7 @@
     }
     finally
     {
+      ownUploadInFlight = false;
       state.uploading = false;
       ui.sendBtn.disabled = false;
       updateSendButton();
@@ -693,31 +734,48 @@
     {
       return;
     }
-    if (meta.senderId && meta.senderId === state.clientId && !force)
+    if (!force && isOwnSnapshot(meta))
     {
-      state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, meta.version);
+      if (meta.senderId === state.clientId || meta.version <= state.lastOwnSentVersion || ownUploadInFlight)
+      {
+        noteOwnSentVersion(meta.version);
+      }
       return;
     }
     if (!force && meta.version <= state.lastSeenRemoteVersion)
     {
       return;
     }
-    state.lastSeenRemoteVersion = meta.version;
+    const epoch = ++remoteApplyEpoch;
+    const applyVersion = meta.version;
+    const applySender = meta.senderId || '';
+    state.lastSeenRemoteVersion = Math.max(state.lastSeenRemoteVersion, applyVersion);
     state.remoteMeta = meta;
     state.connected = true;
     setStatus('на связи', true);
     if (meta.empty)
     {
-      state.remoteImage = null;
-      requestRender();
+      if (epoch === remoteApplyEpoch)
+      {
+        state.remoteImage = null;
+        requestRender();
+      }
       return;
     }
     try
     {
       const res = await fetch(
-        '/api/snapshot/image?room=' + encodeURIComponent(state.room) + '&v=' + encodeURIComponent(meta.version),
+        '/api/snapshot/image?room=' + encodeURIComponent(state.room) + '&v=' + encodeURIComponent(applyVersion),
         { cache: 'no-store' }
       );
+      if (epoch !== remoteApplyEpoch)
+      {
+        return;
+      }
+      if (applySender === state.clientId || applyVersion <= state.lastOwnSentVersion)
+      {
+        return;
+      }
       if (res.status === 204)
       {
         state.remoteImage = null;
@@ -737,6 +795,13 @@
         img.onerror = reject;
         img.src = url;
       });
+      if (epoch !== remoteApplyEpoch
+        || applySender === state.clientId
+        || applyVersion <= state.lastOwnSentVersion)
+      {
+        URL.revokeObjectURL(url);
+        return;
+      }
       if (state.remoteImage && state.remoteImage._objectUrl)
       {
         URL.revokeObjectURL(state.remoteImage._objectUrl);
@@ -1028,10 +1093,73 @@
 
   function setTool(tool)
   {
+    if (tool === 'hand' && state.tool !== 'hand')
+    {
+      toolBeforeHand = state.tool === 'erase' ? 'erase' : 'draw';
+    }
     state.tool = tool;
     ui.eraseBtn.classList.toggle('active', tool === 'erase');
-    ui.handBtn.classList.toggle('active', tool === 'hand');
+    if (ui.handBtn)
+    {
+      ui.handBtn.classList.toggle('active', tool === 'hand');
+      ui.handBtn.setAttribute('aria-pressed', tool === 'hand' ? 'true' : 'false');
+    }
     document.body.classList.toggle('hand-mode', tool === 'hand');
+  }
+
+  function toggleHandTool()
+  {
+    if (state.tool === 'hand')
+    {
+      setTool(toolBeforeHand === 'erase' ? 'erase' : 'draw');
+    }
+    else
+    {
+      setTool('hand');
+    }
+  }
+
+  function downloadPngBlob(blob, filename)
+  {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'mel.png';
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function shareViewportPng()
+  {
+    if (viewMode)
+    {
+      return;
+    }
+    const shot = await renderViewportBlob();
+    if (shot.empty || !shot.blob)
+    {
+      showToast('Доска пуста');
+      return;
+    }
+    const file = new File([shot.blob], 'mel.png', { type: 'image/png' });
+    try
+    {
+      if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share)
+      {
+        await navigator.share({ files: [file], title: 'Мел' });
+        return;
+      }
+    }
+    catch (err)
+    {
+      if (err && err.name === 'AbortError')
+      {
+        return;
+      }
+      // Fall through to download when share fails for other reasons.
+    }
+    downloadPngBlob(shot.blob, 'mel.png');
+    showToast('PNG сохранён');
   }
 
   function resetView()
@@ -1356,7 +1484,10 @@
       });
     });
     ui.eraseBtn.addEventListener('click', () => setTool(state.tool === 'erase' ? 'draw' : 'erase'));
-    ui.handBtn.addEventListener('click', () => setTool(state.tool === 'hand' ? 'draw' : 'hand'));
+    if (ui.handBtn)
+    {
+      ui.handBtn.addEventListener('click', toggleHandTool);
+    }
     ui.gridBtn.addEventListener('click', () =>
     {
       setGridEnabled(!state.grid);
@@ -1388,6 +1519,13 @@
     {
       sendViewportSnapshot();
     });
+    if (ui.shareBtn)
+    {
+      ui.shareBtn.addEventListener('click', () =>
+      {
+        shareViewportPng();
+      });
+    }
     document.getElementById('copyBtn').addEventListener('click', () => exportPng(false));
     document.getElementById('pngBtn').addEventListener('click', () => exportPng(true));
     document.getElementById('mirrorBtn').addEventListener('click', mirrorLink);
@@ -1412,6 +1550,10 @@
     {
       document.body.classList.add('viewer');
       ui.toolbar.classList.add('hidden');
+      if (ui.topActions)
+      {
+        ui.topActions.classList.add('hidden');
+      }
       ui.viewerBar.classList.remove('hidden');
       document.title = 'Мел — зеркало';
     }
@@ -1478,6 +1620,7 @@
         localEditVersion: state.localEditVersion,
         lastUploadedEditVersion: state.lastUploadedEditVersion,
         lastSeenRemoteVersion: state.lastSeenRemoteVersion,
+        lastOwnSentVersion: state.lastOwnSentVersion,
         lastSentViewKey: state.lastSentViewKey,
         dirty: isDirty(),
         pointerDown: state.pointerDown,
@@ -1491,10 +1634,17 @@
     },
     setGridEnabled,
     setGridPercent,
+    setTool,
+    toggleHandTool,
     async sendNow()
     {
       const result = await sendViewportSnapshot();
       return Object.assign({ result }, window.MelBoard.getState());
+    },
+    async shareNow()
+    {
+      await shareViewportPng();
+      return window.MelBoard.getState();
     },
     async renderViewportNow()
     {

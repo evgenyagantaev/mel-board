@@ -242,6 +242,136 @@ test('viewer ignores own senderId and updates when remote version advances', asy
   }
 });
 
+test('editor send does not paint own snapshot as background; others still do', async () =>
+{
+  const port = 4125;
+  const child = await startServer(port);
+  let browser;
+  try
+  {
+    browser = await launchBrowser();
+    const editor = await browser.newPage();
+    await editor.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1, hasTouch: true });
+    await editor.goto('http://127.0.0.1:' + port + '/?room=uiownbg1', { waitUntil: 'domcontentloaded' });
+    await editor.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+
+    await editor.mouse.move(260, 270);
+    await editor.mouse.down();
+    await editor.mouse.move(440, 330, { steps: 10 });
+    await editor.mouse.up();
+    await editor.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    await editor.click('#sendBtn');
+    await editor.waitForFunction(() =>
+    {
+      const st = window.MelBoard.getState();
+      return st.lastUploadedEditVersion === st.localEditVersion && !st.uploading && st.lastOwnSentVersion >= 1;
+    }, { timeout: 5000 });
+
+    // Give SSE / meta poll a chance to race the PUT response.
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await editor.evaluate(() => window.MelBoard.pollNow());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    let st = await editor.evaluate(() => window.MelBoard.getState());
+    assert.equal(st.hasRemoteImage, false);
+    assert.ok(st.lastOwnSentVersion >= 1);
+    assert.ok(st.lastSeenRemoteVersion >= st.lastOwnSentVersion);
+
+    const tiny = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    await fetch('http://127.0.0.1:' + port + '/api/snapshot?room=uiownbg1', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'image/png',
+        'X-Client-Id': 'other-tablet',
+        'X-Board-Width': '8',
+        'X-Board-Height': '8',
+        'X-Empty': '0'
+      },
+      body: tiny
+    });
+    await editor.evaluate(() => window.MelBoard.pollNow());
+    await editor.waitForFunction(() => window.MelBoard.getState().hasRemoteImage === true, { timeout: 5000 });
+    st = await editor.evaluate(() => window.MelBoard.getState());
+    assert.ok(st.lastSeenRemoteVersion > st.lastOwnSentVersion);
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});
+
+test('top-bar hand toggles pan mode; undo/redo icons stay wired', async () =>
+{
+  const port = 4126;
+  const child = await startServer(port);
+  let browser;
+  try
+  {
+    browser = await launchBrowser();
+    const page = await browser.newPage();
+    await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 1, hasTouch: true });
+    await page.goto('http://127.0.0.1:' + port + '/?room=uihand1', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.MelBoard, { timeout: 5000 });
+
+    await page.mouse.move(200, 280);
+    await page.mouse.down();
+    await page.mouse.move(300, 340, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForFunction(() => window.MelBoard.getState().strokes.length === 1, { timeout: 3000 });
+
+    const top = await page.evaluate(() =>
+    {
+      const undo = document.getElementById('undoBtn');
+      const redo = document.getElementById('redoBtn');
+      const hand = document.getElementById('handBtn');
+      const bar = document.getElementById('topActions');
+      return {
+        inTop: !!(bar && bar.contains(undo) && bar.contains(redo) && bar.contains(hand)),
+        undoDisabled: undo.disabled,
+        redoDisabled: redo.disabled,
+        shareExists: !!document.getElementById('shareBtn')
+      };
+    });
+    assert.equal(top.inTop, true);
+    assert.equal(top.undoDisabled, false);
+    assert.equal(top.redoDisabled, true);
+    assert.equal(top.shareExists, true);
+
+    await page.evaluate(() => window.MelBoard.toggleHandTool());
+    await page.waitForFunction(() => window.MelBoard.getState().tool === 'hand', { timeout: 2000 });
+    assert.equal(await page.evaluate(() => document.getElementById('handBtn').classList.contains('active')), true);
+
+    await page.evaluate(() => window.MelBoard.toggleHandTool());
+    await page.waitForFunction(() => window.MelBoard.getState().tool === 'draw', { timeout: 2000 });
+
+    await page.evaluate(() => document.getElementById('eraseBtn').click());
+    await page.waitForFunction(() => window.MelBoard.getState().tool === 'erase', { timeout: 2000 });
+    await page.evaluate(() => window.MelBoard.toggleHandTool());
+    await page.waitForFunction(() => window.MelBoard.getState().tool === 'hand', { timeout: 2000 });
+    await page.evaluate(() => window.MelBoard.toggleHandTool());
+    await page.waitForFunction(() => window.MelBoard.getState().tool === 'erase', { timeout: 2000 });
+
+    await page.evaluate(() => document.getElementById('undoBtn').click());
+    await page.waitForFunction(() => window.MelBoard.getState().strokes.length === 0, { timeout: 3000 });
+  }
+  finally
+  {
+    if (browser)
+    {
+      await browser.close();
+    }
+    child.kill('SIGTERM');
+  }
+});
+
 test('bare root URL joins shared main room for editor and mirror', async () =>
 {
   const port = 4123;

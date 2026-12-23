@@ -226,9 +226,46 @@ body.viewer #board
   {
     display: none;
   }
+
+  .top-actions
+  {
+    left: 8px;
+    right: auto;
+    transform: none;
+    top: calc(max(8px, env(safe-area-inset-top)) + 48px);
+  }
+
+  .icon-btn
+  {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .icon-btn svg
+  {
+    width: 20px;
+    height: 20px;
+  }
+
+  .zoom-chip
+  {
+    max-width: min(220px, calc(100vw - 16px));
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .zoom-chip button
+  {
+    padding: 6px 8px;
+    font-size: 12px;
+    min-height: 36px;
+    min-width: 0;
+  }
 }
 
-.zoom-chip, .status-chip, .viewer-bar
+.zoom-chip, .status-chip, .viewer-bar, .top-actions
 {
   position: fixed;
   z-index: 6;
@@ -262,6 +299,56 @@ body.viewer #board
   padding: 8px 12px;
   font-size: 13px;
   color: var(--muted);
+}
+
+.top-actions
+{
+  top: max(8px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  gap: 4px;
+  padding: 4px;
+  z-index: 7;
+}
+
+.icon-btn
+{
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #1d2420;
+  color: var(--chalk);
+}
+
+.icon-btn svg
+{
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+.icon-btn.active
+{
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.icon-btn:disabled
+{
+  opacity: 0.35;
+  color: rgba(201, 207, 200, 0.55);
+}
+
+.icon-btn:disabled svg
+{
+  opacity: 0.85;
 }
 
 .viewer-bar
